@@ -2,18 +2,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Url;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 
 const OPENCODE_GENERATE_PATH: &str = "/api/experimental/generate/text";
+const OPENCODE_GENERATE_PATH_V2_1: &str = "/api/experimental/generate";
 const OPENCODE_TOKEN_ENV: &str = "GITBOT_OPENCODE_TOKEN";
 const OPENCODE_PASSWORD_ENV: &str = "GITBOT_OPENCODE_PASSWORD";
 const OPENCODE_BASIC_USER: &str = "opencode";
@@ -21,6 +23,7 @@ const OPENCODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENCODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HTTP_ERROR_SNIPPET: usize = 512;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 const SNAPSHOT_REF: &str = "refs/gitbot/current";
 const MAX_BLOB_BYTES: u64 = 256 * 1024;
@@ -66,24 +69,218 @@ struct GenerateTextData {
     text: String,
 }
 
-/// Call OpenCode V2's stateless one-shot text generation endpoint
-/// (`POST /api/experimental/generate/text`) over numeric loopback HTTP only.
+#[derive(Deserialize)]
+struct ServiceRegistration {
+    url: String,
+    pid: u32,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ServerInfo {
+    version: String,
+    pid: u32,
+}
+
+struct OpenCodeConnection {
+    endpoint: String,
+    token: Option<String>,
+    password: Option<String>,
+}
+
+impl OpenCodeConnection {
+    fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let mut url = validate_loopback_endpoint(&self.endpoint)?;
+        url.set_path(path);
+        let client = opencode_client(DISCOVERY_TIMEOUT)?;
+        let response = authorize(
+            client.get(url),
+            self.token.as_deref(),
+            self.password.as_deref(),
+        )?
+        .send()
+        .context("Could not connect to local OpenCode")?;
+        decode_opencode(response)
+    }
+
+    fn check(&self, expected_pid: Option<u32>) -> Result<()> {
+        let info: ServerInfo = self.get("/api/info")?;
+        anyhow::ensure!(
+            info.version.starts_with("2.") && info.pid != 0,
+            "The local endpoint is not an OpenCode V2 service"
+        );
+        anyhow::ensure!(
+            expected_pid.is_none_or(|pid| pid == info.pid),
+            "OpenCode V2 service does not match the local registration"
+        );
+        Ok(())
+    }
+}
+
+fn registered_connection(file: &Path) -> Result<OpenCodeConnection> {
+    let uid = fs::metadata("/proc/self")?.uid();
+    let is_private =
+        |meta: &fs::Metadata| meta.is_file() && meta.mode() & 0o077 == 0 && meta.uid() == uid;
+    let meta = fs::symlink_metadata(file)?;
+    anyhow::ensure!(
+        is_private(&meta),
+        "OpenCode service registration is not private"
+    );
+    let file = fs::File::open(file)?;
+    let opened = file.metadata()?;
+    anyhow::ensure!(
+        is_private(&opened) && opened.dev() == meta.dev() && opened.ino() == meta.ino(),
+        "OpenCode service registration changed during discovery"
+    );
+    let mut data = Vec::new();
+    file.take(8193).read_to_end(&mut data)?;
+    anyhow::ensure!(
+        data.len() <= 8192,
+        "OpenCode service registration is too large"
+    );
+    let registered: ServiceRegistration =
+        serde_json::from_slice(&data).context("Invalid local OpenCode service registration")?;
+    anyhow::ensure!(
+        registered.pid != 0
+            && fs::metadata(format!("/proc/{}", registered.pid))
+                .is_ok_and(|meta| meta.uid() == uid)
+            && !registered.password.is_empty(),
+        "OpenCode service registration is stale or missing authentication"
+    );
+    let connection = OpenCodeConnection {
+        endpoint: registered.url,
+        token: None,
+        password: Some(registered.password),
+    };
+    connection.check(Some(registered.pid))?;
+    Ok(connection)
+}
+
+fn discover_connection(fallback: &str) -> Result<OpenCodeConnection> {
+    let registration = directories::BaseDirs::new().and_then(|dirs| {
+        dirs.state_dir()
+            .map(|path| path.join("opencode/service.json"))
+    });
+    if let Some(file) = registration
+        && let Ok(connection) = registered_connection(&file)
+    {
+        return Ok(connection);
+    }
+    let fallback = fallback.trim();
+    if fallback.is_empty() {
+        bail!("No compatible local OpenCode server found. Open OpenCode V2 and retry");
+    }
+    let connection = OpenCodeConnection {
+        endpoint: fallback.to_owned(),
+        token: std::env::var(OPENCODE_TOKEN_ENV).ok(),
+        password: std::env::var(OPENCODE_PASSWORD_ENV).ok(),
+    };
+    connection
+        .check(None)
+        .context("No compatible local OpenCode server found. Open OpenCode V2 and retry")?;
+    Ok(connection)
+}
+
+#[derive(Deserialize)]
+struct ModelCatalog {
+    data: Vec<CatalogModel>,
+}
+
+#[derive(Deserialize)]
+struct CatalogModel {
+    #[serde(rename = "providerID")]
+    provider: String,
+    id: String,
+    capabilities: Option<ModelCapabilities>,
+}
+
+#[derive(Deserialize)]
+struct ModelCapabilities {
+    input: Option<Vec<String>>,
+    output: Option<Vec<String>>,
+}
+
+pub(crate) fn opencode_models(endpoint: &str) -> Result<Vec<String>> {
+    connection_models(&discover_connection(endpoint)?)
+}
+
+fn connection_models(connection: &OpenCodeConnection) -> Result<Vec<String>> {
+    let catalog: ModelCatalog = connection.get("/api/model")?;
+    Ok(catalog
+        .data
+        .into_iter()
+        .filter(|item| {
+            let has_text = |items: &Option<Vec<String>>| {
+                items
+                    .as_ref()
+                    .is_some_and(|items| items.iter().any(|format| format == "text"))
+            };
+            !item.provider.is_empty()
+                && !item.provider.contains('/')
+                && item.provider.trim() == item.provider
+                && !item.id.is_empty()
+                && item.id.trim() == item.id
+                && item
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|cap| has_text(&cap.input) && has_text(&cap.output))
+        })
+        .map(|item| format!("{}/{}", item.provider, item.id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// Call OpenCode V2's stateless one-shot text generation API over numeric loopback HTTP only.
 ///
-/// No sessions or tools are used. Redirects and proxies are disabled.
-/// If `GITBOT_OPENCODE_TOKEN` is set and non-empty (after trimming), it is sent
-/// as a Bearer token; otherwise, if `GITBOT_OPENCODE_PASSWORD` is set and
-/// non-empty, HTTP Basic auth (`opencode:<password>`) is used.
+/// The managed service takes precedence over the explicit standalone fallback.
+/// Use its OpenAPI document to select the supported route before sending data.
+/// No sessions, tools, redirects or proxies are used.
 pub fn generate(endpoint: &str, model: &str, instructions: &str, input: &str) -> Result<String> {
-    let token = std::env::var(OPENCODE_TOKEN_ENV).ok();
-    let password = std::env::var(OPENCODE_PASSWORD_ENV).ok();
+    parse_model_ref(model)?;
+    let connection = discover_connection(endpoint)?;
+    let spec: OpenCodeSpec = connection.get("/openapi.json")?;
+    let mut url = validate_loopback_endpoint(&connection.endpoint)?;
+    url.set_path(spec.text_generation_path()?);
     generate_with_auth(
-        endpoint,
+        url.as_str(),
         model,
         instructions,
         input,
-        token.as_deref(),
-        password.as_deref(),
+        connection.token.as_deref(),
+        connection.password.as_deref(),
     )
+}
+
+#[derive(Deserialize)]
+struct OpenCodeSpec {
+    paths: HashMap<String, OpenCodePath>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodePath {
+    post: Option<OpenCodeOperation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeOperation {
+    operation_id: Option<String>,
+}
+
+impl OpenCodeSpec {
+    fn text_generation_path(&self) -> Result<&'static str> {
+        [OPENCODE_GENERATE_PATH, OPENCODE_GENERATE_PATH_V2_1]
+            .into_iter()
+            .find(|path| {
+                self.paths
+                    .get(*path)
+                    .and_then(|route| route.post.as_ref())
+                    .and_then(|post| post.operation_id.as_deref())
+                    == Some("experimental.generate.text")
+            })
+            .context("This OpenCode V2 service does not advertise one-shot text generation")
+    }
 }
 
 fn generate_with_auth(
@@ -98,23 +295,40 @@ fn generate_with_auth(
     let model_ref = parse_model_ref(model)?;
     let prompt = build_delimited_prompt(instructions, input);
 
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .no_proxy()
-        .connect_timeout(OPENCODE_CONNECT_TIMEOUT)
-        .timeout(OPENCODE_REQUEST_TIMEOUT)
-        .build()
-        .context("failed to build OpenCode HTTP client")?;
-
+    let client = opencode_client(OPENCODE_REQUEST_TIMEOUT)?;
     let payload = GenerateTextRequest {
         prompt: &prompt,
         model: model_ref,
     };
 
+    let response = authorize(
+        client.post(url).json(&payload),
+        bearer_token,
+        basic_password,
+    )?
+    .send()
+    .context("failed to send request to local OpenCode endpoint")?;
+    Ok(decode_opencode::<GenerateTextResponse>(response)?.data.text)
+}
+
+fn opencode_client(timeout: Duration) -> Result<Client> {
+    Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(OPENCODE_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
+        .build()
+        .context("failed to build OpenCode HTTP client")
+}
+
+fn authorize(
+    mut request: RequestBuilder,
+    bearer_token: Option<&str>,
+    basic_password: Option<&str>,
+) -> Result<RequestBuilder> {
     let bearer_token = bearer_token.map(str::trim).filter(|t| !t.is_empty());
     let basic_password = basic_password.filter(|p| !p.is_empty());
 
-    let mut request = client.post(url).json(&payload);
     if let Some(token) = bearer_token {
         if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
             bail!("{OPENCODE_TOKEN_ENV} contains invalid header characters");
@@ -123,14 +337,15 @@ fn generate_with_auth(
     } else if let Some(password) = basic_password {
         // `opencode serve` protected by OPENCODE_PASSWORD uses HTTP Basic auth.
         if password.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            bail!("{OPENCODE_PASSWORD_ENV} contains invalid header characters");
+            bail!("OpenCode Basic-auth password contains invalid header characters");
         }
         request = request.basic_auth(OPENCODE_BASIC_USER, Some(password));
     }
 
-    let response = request
-        .send()
-        .context("failed to send request to local OpenCode endpoint")?;
+    Ok(request)
+}
+
+fn decode_opencode<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
         // Provider errors can echo the request or its credentials; never export them.
@@ -150,9 +365,7 @@ fn generate_with_auth(
         );
     }
 
-    let parsed: GenerateTextResponse =
-        serde_json::from_slice(&body).context("failed to decode OpenCode GenerateTextResponse")?;
-    Ok(parsed.data.text)
+    serde_json::from_slice(&body).context("failed to decode OpenCode response")
 }
 
 pub(crate) fn validate_loopback_endpoint(endpoint: &str) -> Result<Url> {
@@ -183,14 +396,14 @@ pub(crate) fn validate_loopback_endpoint(endpoint: &str) -> Result<Url> {
     }
 
     match url.path() {
-        "" | "/" | OPENCODE_GENERATE_PATH => {
+        "" | "/" => {
             url.set_path(OPENCODE_GENERATE_PATH);
         }
+        OPENCODE_GENERATE_PATH | OPENCODE_GENERATE_PATH_V2_1 => {}
         other => {
             bail!(
-                "OpenCode endpoint path '{}' is not supported; pass base loopback URL or {}",
-                other,
-                OPENCODE_GENERATE_PATH
+                "OpenCode endpoint path '{}' is not supported; use the base loopback URL",
+                other
             );
         }
     }
@@ -1647,8 +1860,8 @@ mod tests {
                     }
                 }
 
-                if let (Some(end), Some(len)) = (header_end, content_length)
-                    && raw.len() >= end + len
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length.unwrap_or_default()
                 {
                     break;
                 }
@@ -1698,6 +1911,175 @@ mod tests {
             let (k, v) = line.split_once(':')?;
             k.trim().eq_ignore_ascii_case(name).then_some(v.trim())
         })
+    }
+
+    #[test]
+    fn discovers_private_v2_registration_with_matching_pid_and_basic_auth() {
+        let pid = std::process::id();
+        let (url, worker) = spawn_stub_http_server(
+            "HTTP/1.1 200 OK",
+            "",
+            serde_json::json!({"version":"2.1.2","pid":pid}).to_string(),
+        );
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "{}",
+            serde_json::json!({"url":url,"pid":pid,"password":"secret-pass"})
+        )
+        .unwrap();
+        let connection = registered_connection(file.path()).unwrap();
+        assert_eq!(connection.endpoint, url);
+        let request = worker.join().unwrap();
+        assert!(request.starts_with("GET /api/info HTTP/1.1"));
+        assert_eq!(
+            header_value(request.split("\r\n\r\n").next().unwrap(), "authorization"),
+            Some("Basic b3BlbmNvZGU6c2VjcmV0LXBhc3M=")
+        );
+    }
+
+    #[test]
+    fn registered_connection_rejects_non_loopback_and_wrong_pid() {
+        let pid = std::process::id();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "{}",
+            serde_json::json!({"url":"http://192.0.2.1:4096","pid":pid,"password":"secret-pass"})
+        )
+        .unwrap();
+        assert!(
+            registered_connection(file.path())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("loopback")
+        );
+
+        let (url, worker) = spawn_stub_http_server(
+            "HTTP/1.1 200 OK",
+            "",
+            serde_json::json!({"version":"2.1.2","pid":pid + 1}).to_string(),
+        );
+        fs::write(
+            file.path(),
+            serde_json::to_vec(&serde_json::json!({"url":url,"pid":pid,"password":"secret-pass"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            registered_connection(file.path())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("does not match")
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn registered_connection_rejects_untrusted_files_and_stale_pid_before_auth() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let link = dir.path().join("alias");
+        symlink(file.path(), &link).unwrap();
+        let error = |path: &Path| registered_connection(path).err().unwrap().to_string();
+        assert!(error(&link).contains("not private"));
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(error(file.path()).contains("not private"));
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(file.path(), vec![b' '; 8193]).unwrap();
+        assert!(error(file.path()).contains("too large"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        for pid in [0, u32::MAX] {
+            fs::write(
+                file.path(),
+                serde_json::json!({"url":url,"pid":pid,"password":"secret-pass"}).to_string(),
+            )
+            .unwrap();
+            assert!(error(file.path()).contains("stale"));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn lists_unique_text_models_from_v2_catalog() {
+        let (endpoint, worker) = spawn_stub_http_server(
+            "HTTP/1.1 200 OK",
+            "",
+            r#"{"location":{},"data":[
+          {"providerID":"test","id":"chat","capabilities":{"input":["text"],"output":["text"]}},
+          {"providerID":"test","id":"chat","capabilities":{"input":["text"],"output":["text"]}},
+          {"providerID":"test","id":"image","capabilities":{"input":["text"],"output":["image"]}},
+          {"providerID":"test","id":"omitted"},
+          {"providerID":"test","id":"partial","capabilities":{"input":["text"],"output":null}},
+          {"providerID":"bad/provider","id":"chat","capabilities":{"input":["text"],"output":["text"]}}
+        ]}"#
+            .to_owned(),
+        );
+        let connection = OpenCodeConnection {
+            endpoint,
+            token: None,
+            password: None,
+        };
+        assert_eq!(connection_models(&connection).unwrap(), ["test/chat"]);
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .starts_with("GET /api/model HTTP/1.1")
+        );
+    }
+
+    #[test]
+    fn selects_only_advertised_stateless_text_endpoint() {
+        let spec = |paths| {
+            serde_json::from_value::<OpenCodeSpec>(serde_json::json!({"paths": paths})).unwrap()
+        };
+        let text = serde_json::json!({"post": {"operationId": "experimental.generate.text"}});
+        assert_eq!(
+            spec(serde_json::json!({OPENCODE_GENERATE_PATH_V2_1: text}))
+                .text_generation_path()
+                .unwrap(),
+            OPENCODE_GENERATE_PATH_V2_1
+        );
+        assert_eq!(
+            spec(serde_json::json!({OPENCODE_GENERATE_PATH: text}))
+                .text_generation_path()
+                .unwrap(),
+            OPENCODE_GENERATE_PATH
+        );
+        assert!(
+            spec(serde_json::json!({"/api/session/{sessionID}/generate": text}))
+                .text_generation_path()
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated or explicitly selected local OpenCode V2 service"]
+    fn smoke_local_opencode_service() {
+        let models = opencode_models("").expect("OpenCode catalog");
+        assert!(!models.is_empty());
+        eprintln!("OpenCode model catalog: {} text models", models.len());
+        let model = std::env::var("GITBOT_SMOKE_MODEL").unwrap_or_default();
+        assert!(model.is_empty() || models.contains(&model));
+        let text = generate(
+            "",
+            &model,
+            "If given a test word, reply with that exact word only.",
+            "GITBOT_OK",
+        )
+        .expect("OpenCode synthetic generation");
+        assert!(text.contains("GITBOT_OK"));
     }
 
     #[test]
@@ -1825,9 +2207,9 @@ mod tests {
         for (bearer, password, expected_var) in [
             (Some("tok\r\nEvil: 1"), None, OPENCODE_TOKEN_ENV),
             (Some("tok\0x"), None, OPENCODE_TOKEN_ENV),
-            (None, Some("pass\nword"), OPENCODE_PASSWORD_ENV),
-            (Some("   "), Some("pass\r\nword"), OPENCODE_PASSWORD_ENV),
-            (Some(""), Some("pass\0word"), OPENCODE_PASSWORD_ENV),
+            (None, Some("pass\nword"), "Basic-auth password"),
+            (Some("   "), Some("pass\r\nword"), "Basic-auth password"),
+            (Some(""), Some("pass\0word"), "Basic-auth password"),
         ] {
             let err = generate_with_auth("http://127.0.0.1:1", "", "inst", "in", bearer, password)
                 .expect_err("invalid header characters must be rejected");

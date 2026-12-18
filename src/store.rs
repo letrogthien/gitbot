@@ -45,7 +45,7 @@ impl Default for Workspace {
             remote: String::new(),
             branch: "main".into(),
             export_dir: String::new(),
-            endpoint: "http://127.0.0.1:4096".into(),
+            endpoint: String::new(),
             model: String::new(),
         }
     }

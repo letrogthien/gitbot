@@ -15,6 +15,7 @@ use std::{
 };
 
 const APP_ID: &str = "io.gitbot.Desktop";
+const OPENCODE_DEFAULT_LABEL: &str = "OpenCode default";
 const POLL_INTERVAL_SECS: u32 = 60;
 const EVENT_DRAIN_MS: u64 = 80;
 const MAX_BACKOFF_SHIFT: u32 = 4;
@@ -101,6 +102,11 @@ enum UiEvent {
         target_key: TargetKey,
         result: Result<Option<Detail>, String>,
     },
+    ModelsLoaded {
+        request_id: u64,
+        workspace_id: i64,
+        result: Result<Vec<String>, String>,
+    },
     PollDiscovered {
         account_key: AccountKey,
         workspace_id: i64,
@@ -159,6 +165,39 @@ struct ActionFinishedOutcome {
     matches_selected_target: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum ModelCatalogStatus {
+    #[default]
+    Idle,
+    Loading,
+    Loaded,
+    Error(String),
+}
+
+struct ManualActionPlan {
+    workspace: Workspace,
+    todo: Todo,
+    action: Action,
+    selected_model: Option<String>,
+    needs_disclosure: bool,
+}
+
+struct WorkspaceFormInput {
+    name: String,
+    base: String,
+    project: u64,
+    enabled: bool,
+    auto_read: bool,
+    auto_summary: bool,
+    auto_source: bool,
+    auto_draft: bool,
+    ai_acknowledged: bool,
+    remote: String,
+    branch_raw: String,
+    export_dir: String,
+    endpoint: String,
+}
+
 #[derive(Default)]
 struct AppState {
     workspaces: Vec<Workspace>,
@@ -168,6 +207,10 @@ struct AppState {
     current_detail: Option<Detail>,
     detail_loading: bool,
     detail_request_id: u64,
+    model_request_id: u64,
+    model_catalog_status: ModelCatalogStatus,
+    available_models: Vec<String>,
+    selected_model: String,
     polling_accounts: HashMap<AccountKey, i64>,
     busy_actions: HashMap<AccountTargetKey, String>,
     account_errors: HashMap<AccountKey, String>,
@@ -295,11 +338,142 @@ impl AppState {
         self.detail_request_id
     }
 
+    fn bump_model_request_id(&mut self) -> u64 {
+        self.model_request_id = self.model_request_id.wrapping_add(1);
+        self.model_request_id
+    }
+
+    fn reset_model_catalog(&mut self) {
+        self.bump_model_request_id();
+        self.model_catalog_status = ModelCatalogStatus::Idle;
+        self.available_models.clear();
+        self.selected_model.clear();
+    }
+
+    fn begin_models_load(&mut self) -> Option<(Workspace, u64)> {
+        let ws = self.selected_workspace_cloned()?;
+        let (todo_ws_id, _) = self.selected_todo.as_ref()?;
+        if *todo_ws_id != ws.id {
+            return None;
+        }
+        self.model_catalog_status = ModelCatalogStatus::Loading;
+        let request_id = self.bump_model_request_id();
+        Some((ws, request_id))
+    }
+
+    fn apply_models_loaded(
+        &mut self,
+        request_id: u64,
+        workspace_id: i64,
+        result: Result<Vec<String>, String>,
+    ) -> bool {
+        if request_id != self.model_request_id {
+            return false;
+        }
+        let matches_selection = self.selected_workspace == Some(workspace_id)
+            && self
+                .selected_todo
+                .as_ref()
+                .is_some_and(|(ws_id, _)| *ws_id == workspace_id);
+        if !matches_selection {
+            return false;
+        }
+        match result {
+            Ok(models) => {
+                self.available_models = normalize_model_ids(models);
+                if !self.selected_model.is_empty()
+                    && !self.available_models.contains(&self.selected_model)
+                {
+                    self.selected_model.clear();
+                }
+                self.model_catalog_status = ModelCatalogStatus::Loaded;
+            }
+            Err(err) => {
+                self.available_models.clear();
+                self.selected_model.clear();
+                self.model_catalog_status = ModelCatalogStatus::Error(err);
+            }
+        }
+        true
+    }
+
+    fn model_picker_items(&self) -> Vec<String> {
+        let mut items = Vec::with_capacity(self.available_models.len() + 1);
+        items.push(OPENCODE_DEFAULT_LABEL.to_owned());
+        items.extend(self.available_models.iter().cloned());
+        items
+    }
+
+    fn selected_model_index(&self) -> u32 {
+        if self.selected_model.is_empty() {
+            return 0;
+        }
+        self.available_models
+            .iter()
+            .position(|m| m == &self.selected_model)
+            .map_or(0, |idx| (idx + 1) as u32)
+    }
+
+    fn select_model_by_index(&mut self, idx: u32) -> bool {
+        let next = if idx == 0 {
+            String::new()
+        } else {
+            self.available_models
+                .get((idx - 1) as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if self.selected_model == next {
+            return false;
+        }
+        self.selected_model = next;
+        true
+    }
+
+    fn snapshot_selected_model(&self) -> String {
+        if self.selected_model.is_empty() || !self.available_models.contains(&self.selected_model) {
+            String::new()
+        } else {
+            self.selected_model.clone()
+        }
+    }
+
+    fn can_select_model(&self) -> bool {
+        self.selected_todo.is_some() && !self.detail_loading && !self.is_selected_target_busy()
+    }
+
+    fn can_refresh_models(&self) -> bool {
+        self.selected_todo.is_some()
+            && !matches!(self.model_catalog_status, ModelCatalogStatus::Loading)
+    }
+
+    fn plan_manual_action(&self, action: Action) -> Option<ManualActionPlan> {
+        let ws = self.selected_workspace_cloned()?;
+        let (todo_ws_id, todo) = self.selected_todo.as_ref()?;
+        if *todo_ws_id != ws.id
+            || self.detail_loading
+            || self.is_target_busy(&workspace_account_key(&ws), todo_target_key(todo))
+        {
+            return None;
+        }
+        let ai = is_ai_action(action);
+        let selected_model = ai.then(|| self.snapshot_selected_model());
+        let needs_disclosure = ai && !self.ai_disclosed_workspaces.contains(&ws.id);
+        Some(ManualActionPlan {
+            workspace: ws,
+            todo: todo.clone(),
+            action,
+            selected_model,
+            needs_disclosure,
+        })
+    }
+
     fn clear_selected_todo(&mut self) {
         self.selected_todo = None;
         self.current_detail = None;
         self.detail_loading = false;
         self.bump_detail_request_id();
+        self.reset_model_catalog();
     }
 
     fn select_workspace(&mut self, workspace_id: i64) -> Option<Workspace> {
@@ -315,6 +489,13 @@ impl AppState {
     fn select_todo(&mut self, idx: usize) -> Option<(Workspace, Todo, u64)> {
         let ws = self.selected_workspace_cloned()?;
         let todo = self.inbox_for(&ws)?.get(idx)?.clone();
+        if !self
+            .selected_todo
+            .as_ref()
+            .is_some_and(|(id, prior)| *id == ws.id && prior.id == todo.id)
+        {
+            self.selected_model.clear();
+        }
         self.selected_todo = Some((ws.id, todo.clone()));
         self.current_detail = None;
         self.detail_loading = true;
@@ -559,8 +740,9 @@ impl AppState {
         }
     }
 
-    fn apply_workspace_saved(&mut self, saved: Workspace, ai_acknowledged: bool) {
+    fn apply_workspace_saved(&mut self, saved: Workspace, ai_acknowledged: bool) -> bool {
         let account_key = workspace_account_key(&saved);
+        let prev_endpoint = self.workspace_by_id(saved.id).map(|w| w.endpoint);
         if let Some(existing) = self.workspaces.iter_mut().find(|w| w.id == saved.id) {
             *existing = saved.clone();
         } else {
@@ -568,9 +750,15 @@ impl AppState {
         }
         let changed_ws = self.selected_workspace != Some(saved.id);
         self.selected_workspace = Some(saved.id);
-        if changed_ws {
+        let reload_models = if changed_ws {
             self.clear_selected_todo();
-        }
+            false
+        } else if prev_endpoint.as_deref() != Some(saved.endpoint.as_str()) {
+            self.reset_model_catalog();
+            self.selected_todo.is_some()
+        } else {
+            false
+        };
         if saved.enabled {
             self.account_errors.remove(&account_key);
             self.poll_errors.remove(&account_key);
@@ -580,6 +768,7 @@ impl AppState {
         if ai_acknowledged {
             self.ai_disclosed_workspaces.insert(saved.id);
         }
+        reload_models
     }
 }
 
@@ -604,6 +793,10 @@ struct Widgets {
     issue_labels: gtk::Label,
     status_box: gtk::Box,
     status_label: gtk::Label,
+
+    model_dropdown: gtk::DropDown,
+    btn_refresh_models: gtk::Button,
+    model_status_label: gtk::Label,
 
     btn_read: gtk::Button,
     btn_summary: gtk::Button,
@@ -634,6 +827,7 @@ struct UiContext {
     widgets: Widgets,
     state: RefCell<AppState>,
     suppress_selection: Cell<bool>,
+    suppress_model_selection: Cell<bool>,
 }
 
 pub fn run() -> glib::ExitCode {
@@ -842,6 +1036,35 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     status_box.append(&status_label);
     detail_container.append(&status_box);
 
+    // Per-item OpenCode model picker (applies only to manual Summary / Source / Draft)
+    let model_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let model_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let model_label = gtk::Label::new(Some("AI model:"));
+    model_label.set_xalign(0.0);
+    let model_dropdown = gtk::DropDown::from_strings(&[OPENCODE_DEFAULT_LABEL]);
+    model_dropdown.set_hexpand(true);
+    model_dropdown.set_tooltip_text(Some(
+        "Model for manual Summary, Source, and Draft actions on this item. 'OpenCode default' uses the local OpenCode service default.",
+    ));
+    let btn_refresh_models = gtk::Button::with_label("Refresh models");
+    btn_refresh_models.set_tooltip_text(Some(
+        "Detect running local OpenCode service and reload available text models",
+    ));
+    model_row.append(&model_label);
+    model_row.append(&model_dropdown);
+    model_row.append(&btn_refresh_models);
+    model_box.append(&model_row);
+
+    let model_status_label = gtk::Label::new(Some(
+        "OpenCode models not loaded yet. Click Refresh models to detect local OpenCode.",
+    ));
+    model_status_label.set_xalign(0.0);
+    model_status_label.set_wrap(true);
+    model_status_label.set_selectable(true);
+    model_status_label.add_css_class("dim-caption");
+    model_box.append(&model_status_label);
+    detail_container.append(&model_box);
+
     // Manual action buttons (two clean rows so narrow windows stay usable)
     let actions_row_1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let btn_read = gtk::Button::with_label("Load Details");
@@ -1037,6 +1260,9 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
             issue_labels,
             status_box,
             status_label,
+            model_dropdown: model_dropdown.clone(),
+            btn_refresh_models: btn_refresh_models.clone(),
+            model_status_label,
             btn_read: btn_read.clone(),
             btn_summary: btn_summary.clone(),
             btn_source: btn_source.clone(),
@@ -1057,6 +1283,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
         },
         state: RefCell::new(AppState::default()),
         suppress_selection: Cell::new(false),
+        suppress_model_selection: Cell::new(false),
     });
 
     // Wire header actions
@@ -1139,12 +1366,44 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
             if idx < 0 {
                 return;
             }
-            let Some((ws, todo, request_id)) = ctx.state.borrow_mut().select_todo(idx as usize)
-            else {
-                return;
+            let (ws, todo, request_id, model_request_id) = {
+                let mut state = ctx.state.borrow_mut();
+                let Some((ws, todo, request_id)) = state.select_todo(idx as usize) else {
+                    return;
+                };
+                let model_request_id = state.begin_models_load().map(|(_, req_id)| req_id);
+                (ws, todo, request_id, model_request_id)
             };
             ctx.render_detail();
-            ctx.load_detail_async(ws, todo, request_id);
+            ctx.load_detail_async(ws.clone(), todo, request_id);
+            if let Some(model_req_id) = model_request_id {
+                ctx.load_models_async(ws, model_req_id);
+            }
+        });
+    }
+
+    // Wire per-item OpenCode model selection and manual refresh
+    {
+        let ctx = Rc::clone(&ctx);
+        model_dropdown.connect_selected_notify(move |dd| {
+            if ctx.suppress_model_selection.get() {
+                return;
+            }
+            let selected = dd.selected();
+            if selected == gtk::INVALID_LIST_POSITION {
+                return;
+            }
+            ctx.state.borrow_mut().select_model_by_index(selected);
+        });
+    }
+    {
+        let ctx = Rc::clone(&ctx);
+        btn_refresh_models.connect_clicked(move |_| {
+            let load = ctx.state.borrow_mut().begin_models_load();
+            if let Some((ws, request_id)) = load {
+                ctx.render_model_picker();
+                ctx.load_models_async(ws, request_id);
+            }
         });
     }
 
@@ -1245,6 +1504,20 @@ impl UiContext {
         });
     }
 
+    fn load_models_async(self: &Rc<Self>, ws: Workspace, request_id: u64) {
+        let workspace_id = ws.id;
+        let app = self.app.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = app.opencode_models(&ws).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(UiEvent::ModelsLoaded {
+                request_id,
+                workspace_id,
+                result,
+            });
+        });
+    }
+
     fn poll_enabled_workspaces(self: &Rc<Self>, force: bool) {
         let due = self.state.borrow().due_poll_profiles(force, Instant::now());
         for ws in due {
@@ -1332,33 +1605,25 @@ impl UiContext {
     }
 
     fn trigger_item_action(self: &Rc<Self>, action: Action) {
-        let target = {
-            let state = self.state.borrow();
-            let Some(ws) = state.selected_workspace_cloned() else {
-                return;
-            };
-            let Some((todo_ws_id, todo)) = state.selected_todo.as_ref() else {
-                return;
-            };
-            if *todo_ws_id != ws.id
-                || state.detail_loading
-                || state.is_target_busy(&workspace_account_key(&ws), todo_target_key(todo))
-            {
-                return;
-            }
-            let needs_disclosure =
-                is_ai_action(action) && !state.ai_disclosed_workspaces.contains(&ws.id);
-            (ws, todo.clone(), needs_disclosure)
+        let Some(plan) = self.state.borrow().plan_manual_action(action) else {
+            return;
         };
 
-        if target.2 {
-            self.open_ai_disclosure_dialog(target.0, target.1, action);
+        if plan.needs_disclosure {
+            let model = plan.selected_model.unwrap_or_default();
+            self.open_ai_disclosure_dialog(plan.workspace, plan.todo, plan.action, model);
         } else {
-            self.spawn_item_action(target.0, target.1, action);
+            self.spawn_item_action(plan.workspace, plan.todo, plan.action, plan.selected_model);
         }
     }
 
-    fn spawn_item_action(self: &Rc<Self>, ws: Workspace, todo: Todo, action: Action) {
+    fn spawn_item_action(
+        self: &Rc<Self>,
+        ws: Workspace,
+        todo: Todo,
+        action: Action,
+        selected_model: Option<String>,
+    ) {
         let todo_id = todo.id;
         let account_key = workspace_account_key(&ws);
         let target_key = todo_target_key(&todo);
@@ -1381,9 +1646,11 @@ impl UiContext {
         let app = self.app.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = app
-                .action(&ws, todo_id, action)
-                .map_err(|err| format!("{err:#}"));
+            let result = match selected_model.as_deref() {
+                Some(model) => app.action_with_model(&ws, todo_id, action, model),
+                None => app.action(&ws, todo_id, action),
+            }
+            .map_err(|err| format!("{err:#}"));
             let detail = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::ItemActionFinished {
                 account_key,
@@ -1537,6 +1804,20 @@ impl UiContext {
                 }
             }
 
+            UiEvent::ModelsLoaded {
+                request_id,
+                workspace_id,
+                result,
+            } => {
+                let applied =
+                    self.state
+                        .borrow_mut()
+                        .apply_models_loaded(request_id, workspace_id, result);
+                if applied {
+                    self.render_model_picker();
+                }
+            }
+
             UiEvent::PollDiscovered {
                 account_key,
                 workspace_id,
@@ -1630,14 +1911,23 @@ impl UiContext {
     }
 
     fn on_workspace_saved(self: &Rc<Self>, saved: Workspace, ai_acknowledged: bool) {
-        self.state
-            .borrow_mut()
-            .apply_workspace_saved(saved.clone(), ai_acknowledged);
+        let model_load = {
+            let mut state = self.state.borrow_mut();
+            let reload_models = state.apply_workspace_saved(saved.clone(), ai_acknowledged);
+            if reload_models {
+                state.begin_models_load()
+            } else {
+                None
+            }
+        };
         self.render_sidebar();
         self.render_workspace_header_and_error();
         self.render_inbox();
         self.render_detail();
         self.load_inbox_async(saved.clone());
+        if let Some((ws, request_id)) = model_load {
+            self.load_models_async(ws, request_id);
+        }
         if saved.enabled {
             self.poll_workspace_now(saved);
         }
@@ -1882,6 +2172,62 @@ impl UiContext {
         self.suppress_selection.set(false);
     }
 
+    fn render_model_picker(&self) {
+        let (items, selected_idx, status, can_select, can_refresh) = {
+            let state = self.state.borrow();
+            (
+                state.model_picker_items(),
+                state.selected_model_index(),
+                state.model_catalog_status.clone(),
+                state.can_select_model(),
+                state.can_refresh_models(),
+            )
+        };
+
+        let needs_model_update = self
+            .widgets
+            .model_dropdown
+            .model()
+            .and_then(|m| m.downcast::<gtk::StringList>().ok())
+            .is_none_or(|list| {
+                list.n_items() as usize != items.len()
+                    || items.iter().enumerate().any(|(i, expected)| {
+                        list.string(i as u32).as_deref() != Some(expected.as_str())
+                    })
+            });
+
+        self.suppress_model_selection.set(true);
+        if needs_model_update {
+            let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+            let string_list = gtk::StringList::new(&refs);
+            self.widgets.model_dropdown.set_model(Some(&string_list));
+        }
+        if self.widgets.model_dropdown.selected() != selected_idx {
+            self.widgets.model_dropdown.set_selected(selected_idx);
+        }
+        self.suppress_model_selection.set(false);
+
+        self.widgets.model_dropdown.set_sensitive(can_select);
+        self.widgets.btn_refresh_models.set_sensitive(can_refresh);
+        self.widgets
+            .model_status_label
+            .set_text(&format_model_catalog_status(
+                &status,
+                items.len().saturating_sub(1),
+            ));
+        if matches!(status, ModelCatalogStatus::Error(_)) {
+            self.widgets
+                .model_status_label
+                .remove_css_class("dim-caption");
+            self.widgets.model_status_label.add_css_class("badge-error");
+        } else {
+            self.widgets
+                .model_status_label
+                .remove_css_class("badge-error");
+            self.widgets.model_status_label.add_css_class("dim-caption");
+        }
+    }
+
     fn render_detail(&self) {
         let (selected, detail, loading, target_busy, controls) = {
             let state = self.state.borrow();
@@ -1902,6 +2248,8 @@ impl UiContext {
 
         self.widgets.detail_empty.set_visible(false);
         self.widgets.detail_container.set_visible(true);
+
+        self.render_model_picker();
 
         self.widgets.btn_read.set_sensitive(controls.can_read);
         self.widgets.btn_summary.set_sensitive(controls.can_summary);
@@ -2096,7 +2444,13 @@ impl UiContext {
         }
     }
 
-    fn open_ai_disclosure_dialog(self: &Rc<Self>, ws: Workspace, todo: Todo, action: Action) {
+    fn open_ai_disclosure_dialog(
+        self: &Rc<Self>,
+        ws: Workspace,
+        todo: Todo,
+        action: Action,
+        selected_model: String,
+    ) {
         let dialog = gtk::Window::builder()
             .title("AI Data Disclosure")
             .transient_for(&self.window)
@@ -2119,28 +2473,13 @@ impl UiContext {
         heading.add_css_class("section-title");
         content.append(&heading);
 
-        let model_display = if ws.model.trim().is_empty() {
-            "(not configured)"
-        } else {
-            ws.model.trim()
-        };
-        let extra = if matches!(action, Action::Source) {
-            "Selected read-only source snippets from the matched project's configured repository and branch (if mapped) will also be included."
-        } else {
-            "No repository source code is fetched or sent for this step."
-        };
-
         let notice_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         notice_box.add_css_class("disclosure-banner");
-        let body = gtk::Label::new(Some(&format!(
-            "Profile: {}\nTarget: {}\nOpenCode endpoint: {}\nConfigured model: {}\n\n\
-             Although OpenCode runs locally on loopback, your configured model provider may be remote. \
-             Target descriptions and discussion notes may be transmitted to that provider. {extra}\n\n\
-             GitLab tokens are never sent to OpenCode, and the agent runs read-only without shell, file-write, or GitLab write access.",
-            ws.name,
-            format_todo_target(&todo),
-            ws.endpoint,
-            model_display
+        let body = gtk::Label::new(Some(&format_ai_disclosure_body(
+            &ws,
+            &todo,
+            action,
+            &selected_model,
         )));
         body.set_xalign(0.0);
         body.set_wrap(true);
@@ -2168,7 +2507,12 @@ impl UiContext {
             confirm_btn.connect_clicked(move |_| {
                 ctx.state.borrow_mut().ai_disclosed_workspaces.insert(ws.id);
                 dialog.close();
-                ctx.spawn_item_action(ws.clone(), todo.clone(), action);
+                ctx.spawn_item_action(
+                    ws.clone(),
+                    todo.clone(),
+                    action,
+                    Some(selected_model.clone()),
+                );
             });
         }
 
@@ -2274,10 +2618,8 @@ impl UiContext {
             &initial.export_dir,
             "Optional: absolute directory path (default: local app data)",
         );
-        let endpoint_entry = make_entry(&initial.endpoint, "http://127.0.0.1:4096");
-        let model_entry = make_entry(&initial.model, "Optional: provider/model");
 
-        let rows: [(&str, gtk::Widget); 10] = [
+        let rows: [(&str, gtk::Widget); 8] = [
             ("Display name:", name_entry.clone().upcast()),
             ("GitLab URL:", base_entry.clone().upcast()),
             ("Project ID (optional):", project_entry.clone().upcast()),
@@ -2286,8 +2628,6 @@ impl UiContext {
             ("Source remote (optional):", remote_entry.clone().upcast()),
             ("Remote branch (optional):", branch_entry.clone().upcast()),
             ("Export directory:", export_entry.clone().upcast()),
-            ("OpenCode endpoint:", endpoint_entry.clone().upcast()),
-            ("OpenCode model:", model_entry.clone().upcast()),
         ];
 
         for (idx, (label_text, widget)) in rows.into_iter().enumerate() {
@@ -2298,6 +2638,38 @@ impl UiContext {
         }
 
         root.append(&form);
+
+        // Advanced optional OpenCode loopback fallback (auto-discovery is the default;
+        // manual AI models are chosen per item in the detail view).
+        let initial_endpoint_text = initial_fallback_endpoint(&initial, is_new);
+        let endpoint_entry = make_entry(
+            initial_endpoint_text,
+            "Optional: http://127.0.0.1:4096 (standalone OpenCode fallback)",
+        );
+        let advanced_expander =
+            gtk::Expander::new(Some("Advanced: OpenCode loopback fallback (optional)"));
+        advanced_expander.set_expanded(!initial_endpoint_text.is_empty());
+        let advanced_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        advanced_box.set_margin_top(6);
+        advanced_box.set_margin_bottom(4);
+        advanced_box.set_margin_start(12);
+        advanced_box.set_margin_end(4);
+        let advanced_hint = gtk::Label::new(Some(
+            "Gitbot discovers the local OpenCode V2 service automatically. Only set a numeric loopback URL here as a fallback for a standalone OpenCode server. Manual AI models are selected per issue or MR in the detail view.",
+        ));
+        advanced_hint.set_xalign(0.0);
+        advanced_hint.set_wrap(true);
+        advanced_hint.add_css_class("dim-caption");
+        advanced_box.append(&advanced_hint);
+
+        let fallback_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let fallback_label = gtk::Label::new(Some("Fallback endpoint:"));
+        fallback_label.set_xalign(0.0);
+        fallback_row.append(&fallback_label);
+        fallback_row.append(&endpoint_entry);
+        advanced_box.append(&fallback_row);
+        advanced_expander.set_child(Some(&advanced_box));
+        root.append(&advanced_expander);
 
         let auto_frame = gtk::Frame::new(Some(
             "Account automation (account-only profile takes priority)",
@@ -2325,6 +2697,20 @@ impl UiContext {
         auto_box.append(&auto_summary);
         auto_box.append(&auto_source);
         auto_box.append(&auto_draft);
+
+        let auto_model_note = gtk::Label::new(Some(&if initial.model.trim().is_empty() {
+            "Manual AI actions use the model picker in each item detail. Automatic AI only runs when a legacy pinned model is present.".to_owned()
+        } else {
+            format!(
+                "Legacy pinned automation model preserved: {} (manual AI actions use the item detail picker).",
+                initial.model.trim()
+            )
+        }));
+        auto_model_note.set_xalign(0.0);
+        auto_model_note.set_wrap(true);
+        auto_model_note.add_css_class("dim-caption");
+        auto_box.append(&auto_model_note);
+
         auto_frame.set_child(Some(&auto_box));
         root.append(&auto_frame);
 
@@ -2409,7 +2795,7 @@ impl UiContext {
         {
             let ctx = Rc::clone(self);
             let dialog = dialog.clone();
-            let workspace_id = initial.id;
+            let initial_workspace = initial.clone();
             save_btn.connect_clicked(move |btn| {
                 let name = name_entry.text().trim().to_owned();
                 let base = base_entry.text().trim().to_owned();
@@ -2440,7 +2826,7 @@ impl UiContext {
                     );
                     return;
                 }
-                if workspace_id == 0 && token_raw.trim().is_empty() {
+                if initial_workspace.id == 0 && token_raw.trim().is_empty() {
                     show_dialog_error(
                         &dialog_error,
                         "A GitLab personal access token is required to add an account profile.",
@@ -2458,25 +2844,24 @@ impl UiContext {
                     return;
                 }
 
-                let branch = resolve_branch(&remote, &branch_raw);
-                let workspace = Workspace {
-                    id: workspace_id,
-                    name,
-                    base,
-                    project,
-                    account_id: 0,
-                    enabled: enabled_switch.is_active(),
-                    auto_read: auto_read.is_active(),
-                    auto_summary: auto_summary.is_active(),
-                    auto_source: auto_source.is_active(),
-                    auto_draft: auto_draft.is_active(),
-                    global_ai_opt_in: any_ai && disclosure_check.is_active(),
-                    remote,
-                    branch,
-                    export_dir: export_entry.text().trim().to_owned(),
-                    endpoint: endpoint_entry.text().trim().to_owned(),
-                    model: model_entry.text().trim().to_owned(),
-                };
+                let workspace = build_saved_workspace(
+                    &initial_workspace,
+                    WorkspaceFormInput {
+                        name,
+                        base,
+                        project,
+                        enabled: enabled_switch.is_active(),
+                        auto_read: auto_read.is_active(),
+                        auto_summary: auto_summary.is_active(),
+                        auto_source: auto_source.is_active(),
+                        auto_draft: auto_draft.is_active(),
+                        ai_acknowledged: disclosure_check.is_active(),
+                        remote,
+                        branch_raw,
+                        export_dir: export_entry.text().trim().to_owned(),
+                        endpoint: endpoint_entry.text().trim().to_owned(),
+                    },
+                );
                 let token = (!token_raw.trim().is_empty()).then_some(token_raw);
 
                 dialog_error.set_visible(false);
@@ -2665,18 +3050,124 @@ fn format_todo_action(action: &str) -> &str {
     }
 }
 
+fn normalize_model_ids(models: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in models {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == OPENCODE_DEFAULT_LABEL {
+            continue;
+        }
+        let owned = trimmed.to_owned();
+        if seen.insert(owned.clone()) {
+            out.push(owned);
+        }
+    }
+    out
+}
+
+fn format_model_catalog_status(status: &ModelCatalogStatus, model_count: usize) -> String {
+    match status {
+        ModelCatalogStatus::Idle => {
+            "OpenCode default available. Click Refresh models to discover local OpenCode models."
+                .to_owned()
+        }
+        ModelCatalogStatus::Loading => "Discovering local OpenCode V2 models...".to_owned(),
+        ModelCatalogStatus::Loaded => match model_count {
+            0 => "Local OpenCode V2 connected · using OpenCode default (no models listed)."
+                .to_owned(),
+            1 => "Local OpenCode V2 connected · 1 model available.".to_owned(),
+            n => format!("Local OpenCode V2 connected · {n} models available."),
+        },
+        ModelCatalogStatus::Error(err) => {
+            let trimmed = err.trim().trim_end_matches('.');
+            if trimmed.is_empty() {
+                "Local OpenCode V2 unavailable. Open OpenCode V2 and click Refresh models."
+                    .to_owned()
+            } else {
+                format!("{trimmed}. Click Refresh models to retry.")
+            }
+        }
+    }
+}
+
+fn format_ai_disclosure_body(
+    ws: &Workspace,
+    todo: &Todo,
+    action: Action,
+    selected_model: &str,
+) -> String {
+    let model_display = if selected_model.trim().is_empty() {
+        OPENCODE_DEFAULT_LABEL
+    } else {
+        selected_model.trim()
+    };
+    let service_display = if ws.endpoint.trim().is_empty() {
+        "Auto-discovered local OpenCode V2".to_owned()
+    } else {
+        format!(
+            "Auto-discovered local OpenCode V2 (fallback: {})",
+            ws.endpoint.trim()
+        )
+    };
+    let extra = if matches!(action, Action::Source) {
+        "Selected read-only source snippets from the matched project's configured repository and branch (if mapped) will also be included."
+    } else {
+        "No repository source code is fetched or sent for this step."
+    };
+
+    format!(
+        "Profile: {}\nTarget: {}\nOpenCode service: {}\nSelected model: {}\n\n\
+         Although OpenCode runs locally on loopback, your selected model provider may be remote. \
+         Target descriptions and discussion notes may be transmitted to that provider. {extra}\n\n\
+         GitLab tokens are never sent to OpenCode, and the agent runs read-only without shell, file-write, or GitLab write access.",
+        ws.name,
+        format_todo_target(todo),
+        service_display,
+        model_display
+    )
+}
+
+fn initial_fallback_endpoint(initial: &Workspace, is_new: bool) -> &str {
+    if is_new { "" } else { initial.endpoint.trim() }
+}
+
+fn build_saved_workspace(initial: &Workspace, form: WorkspaceFormInput) -> Workspace {
+    let any_ai = form.auto_summary || form.auto_source || form.auto_draft;
+    let branch = resolve_branch(&form.remote, &form.branch_raw);
+    Workspace {
+        id: initial.id,
+        name: form.name,
+        base: form.base,
+        project: form.project,
+        account_id: 0,
+        enabled: form.enabled,
+        auto_read: form.auto_read,
+        auto_summary: form.auto_summary,
+        auto_source: form.auto_source,
+        auto_draft: form.auto_draft,
+        global_ai_opt_in: any_ai && form.ai_acknowledged,
+        remote: form.remote,
+        branch,
+        export_dir: form.export_dir.trim().to_owned(),
+        endpoint: form.endpoint.trim().to_owned(),
+        model: initial.model.clone(),
+    }
+}
+
 fn format_auto_flags(ws: &Workspace) -> String {
     let mut flags = Vec::new();
+    let auto_ai = ws.global_ai_opt_in && !ws.model.trim().is_empty();
     if ws.auto_read {
         flags.push("Read");
     }
-    if ws.global_ai_opt_in && ws.auto_summary {
+    if auto_ai && ws.auto_summary {
         flags.push("Summary");
     }
-    if ws.global_ai_opt_in && ws.auto_source {
+    if auto_ai && ws.auto_source {
         flags.push("Source");
     }
-    if ws.global_ai_opt_in && ws.auto_draft {
+    if auto_ai && ws.auto_draft {
         flags.push("Draft");
     }
     if flags.is_empty() {
@@ -3436,5 +3927,294 @@ mod tests {
         assert_eq!(compute_backoff(2), Duration::from_secs(120));
         assert_eq!(compute_backoff(5), Duration::from_secs(960));
         assert_eq!(compute_backoff(20), Duration::from_secs(960));
+    }
+
+    #[test]
+    fn model_catalog_loads_with_stale_guards_and_error_retry() {
+        let base = "https://gitlab.example";
+        let ws1 = sample_workspace(1, base, 7, 0);
+        let ws2 = sample_workspace(2, base, 8, 0);
+        let todo = sample_todo(101, 42, ResourceKind::Issue, 10, "assigned");
+        let ready_detail = sample_detail(42, 10, "", "", None, serde_json::json!("Ready"));
+
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![ws1.clone(), ws2.clone()]);
+        state.apply_inbox_loaded(workspace_account_key(&ws1), Ok(vec![todo.clone()]));
+        state.apply_inbox_loaded(workspace_account_key(&ws2), Ok(vec![todo.clone()]));
+
+        // Before selecting any item, model catalog cannot load or refresh.
+        assert!(state.begin_models_load().is_none());
+        assert!(!state.can_select_model());
+        assert!(!state.can_refresh_models());
+        assert_eq!(
+            state.model_picker_items(),
+            vec![OPENCODE_DEFAULT_LABEL.to_owned()]
+        );
+
+        // Select item and start catalog discovery.
+        let (_, _, detail_req) = state.select_todo(0).unwrap();
+        let (load_ws, req1) = state.begin_models_load().unwrap();
+        assert_eq!(load_ws.id, ws1.id);
+        assert_eq!(state.model_catalog_status, ModelCatalogStatus::Loading);
+        assert!(!state.can_refresh_models());
+
+        // Start a second refresh before the first returns; first response is stale and ignored.
+        let (_, req2) = state.begin_models_load().unwrap();
+        assert_ne!(req1, req2);
+        assert!(!state.apply_models_loaded(req1, ws1.id, Ok(vec!["stale/model".into()]),));
+        assert_eq!(state.model_catalog_status, ModelCatalogStatus::Loading);
+
+        // Latest response populates deduplicated models while keeping "OpenCode default" at index 0.
+        assert!(state.apply_models_loaded(
+            req2,
+            ws1.id,
+            Ok(vec![
+                " ".into(),
+                OPENCODE_DEFAULT_LABEL.into(),
+                "anthropic/claude-sonnet-4".into(),
+                "openai/gpt-5".into(),
+                "anthropic/claude-sonnet-4".into(),
+            ]),
+        ));
+        assert_eq!(state.model_catalog_status, ModelCatalogStatus::Loaded);
+        assert!(state.can_refresh_models());
+        assert_eq!(
+            state.model_picker_items(),
+            vec![
+                OPENCODE_DEFAULT_LABEL.to_owned(),
+                "anthropic/claude-sonnet-4".to_owned(),
+                "openai/gpt-5".to_owned(),
+            ]
+        );
+        assert_eq!(state.selected_model_index(), 0);
+        assert_eq!(state.snapshot_selected_model(), "");
+
+        // Finish detail loading so picker becomes interactive, then select a model.
+        assert!(state.apply_detail_loaded(
+            detail_req,
+            workspace_account_key(&ws1),
+            ws1.id,
+            todo.id,
+            todo_target_key(&todo),
+            Ok(Some(ready_detail)),
+        ));
+        assert!(state.can_select_model());
+        assert!(state.select_model_by_index(2));
+        assert_eq!(state.selected_model_index(), 2);
+        assert_eq!(state.snapshot_selected_model(), "openai/gpt-5");
+        assert!(!state.select_model_by_index(2));
+
+        // Refreshing preserves the selected model when still returned by OpenCode,
+        // and falls back to OpenCode default when removed or when OpenCode is unavailable.
+        let (_, req3) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(
+            req3,
+            ws1.id,
+            Ok(vec!["openai/gpt-5".into(), "google/gemini-2.5".into()]),
+        ));
+        assert_eq!(state.selected_model_index(), 1);
+        assert_eq!(state.snapshot_selected_model(), "openai/gpt-5");
+
+        let (_, req4) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(
+            req4,
+            ws1.id,
+            Err("No compatible local OpenCode server found. Open OpenCode V2 and retry".into()),
+        ));
+        assert!(matches!(
+            state.model_catalog_status,
+            ModelCatalogStatus::Error(_)
+        ));
+        assert!(state.can_refresh_models());
+        assert_eq!(state.selected_model_index(), 0);
+        assert_eq!(state.snapshot_selected_model(), "");
+        assert_eq!(
+            state.model_picker_items(),
+            vec![OPENCODE_DEFAULT_LABEL.to_owned()]
+        );
+        assert!(
+            format_model_catalog_status(&state.model_catalog_status, 0)
+                .contains("Click Refresh models to retry.")
+        );
+
+        // Switching workspaces invalidates in-flight model loads for the old workspace.
+        let (_, req5) = state.begin_models_load().unwrap();
+        assert!(state.select_workspace(ws2.id).is_some());
+        assert_eq!(state.model_catalog_status, ModelCatalogStatus::Idle);
+        assert!(!state.apply_models_loaded(req5, ws1.id, Ok(vec!["openai/gpt-5".into()])));
+    }
+
+    #[test]
+    fn manual_action_plan_snapshots_selected_model_only_for_ai_actions() {
+        let ws = sample_workspace(1, "https://gitlab.example", 7, 42);
+        let todo = sample_todo(101, 42, ResourceKind::MergeRequest, 9, "mentioned");
+        let other = sample_todo(102, 42, ResourceKind::Issue, 10, "assigned");
+        let ready_detail = sample_detail(42, 9, "", "", None, serde_json::json!("Ready"));
+
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![ws.clone()]);
+        state.apply_inbox_loaded(workspace_account_key(&ws), Ok(vec![todo.clone(), other]));
+        let (_, _, detail_req) = state.select_todo(0).unwrap();
+
+        // While detail is still loading, manual actions cannot start.
+        assert!(state.plan_manual_action(Action::Summary).is_none());
+
+        assert!(state.apply_detail_loaded(
+            detail_req,
+            workspace_account_key(&ws),
+            ws.id,
+            todo.id,
+            todo_target_key(&todo),
+            Ok(Some(ready_detail)),
+        ));
+
+        let (_, model_req) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(
+            model_req,
+            ws.id,
+            Ok(vec![
+                "anthropic/claude-sonnet-4".into(),
+                "openai/gpt-5".into(),
+            ]),
+        ));
+
+        // Default selection snapshots empty string "" and requires AI disclosure on first use.
+        let default_plan = state.plan_manual_action(Action::Summary).unwrap();
+        assert_eq!(default_plan.selected_model.as_deref(), Some(""));
+        assert!(default_plan.needs_disclosure);
+
+        // Choosing a specific model snapshots that model across Summary/Source/Draft, even if the
+        // picker is changed afterwards before the action finishes.
+        assert!(state.select_model_by_index(1));
+        let source_plan = state.plan_manual_action(Action::Source).unwrap();
+        assert_eq!(
+            source_plan.selected_model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert!(source_plan.needs_disclosure);
+
+        assert!(state.select_model_by_index(2));
+        assert_eq!(
+            source_plan.selected_model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+
+        state.ai_disclosed_workspaces.insert(ws.id);
+        let draft_plan = state.plan_manual_action(Action::Draft).unwrap();
+        assert_eq!(draft_plan.selected_model.as_deref(), Some("openai/gpt-5"));
+        assert!(!draft_plan.needs_disclosure);
+
+        // Non-AI manual actions keep selected_model = None and never require AI disclosure.
+        for non_ai in [Action::Read, Action::Export, Action::RetryLabels] {
+            let plan = state.plan_manual_action(non_ai).unwrap();
+            assert_eq!(plan.selected_model, None);
+            assert!(!plan.needs_disclosure);
+        }
+
+        // Busy target blocks both model selection and new manual actions.
+        assert!(state.begin_target_action(&ws, &todo, "Summarizing...".into()));
+        assert!(!state.can_select_model());
+        assert!(state.plan_manual_action(Action::Summary).is_none());
+
+        state.select_todo(1).unwrap();
+        assert_eq!(state.selected_model_index(), 0);
+        assert_eq!(draft_plan.selected_model.as_deref(), Some("openai/gpt-5"));
+    }
+
+    #[test]
+    fn ai_disclosure_shows_selected_model_and_local_service_language() {
+        let mut ws = sample_workspace(1, "https://gitlab.example", 7, 42);
+        ws.endpoint = String::new();
+        let todo = sample_todo(101, 42, ResourceKind::Issue, 12, "assigned");
+
+        let default_body = format_ai_disclosure_body(&ws, &todo, Action::Summary, "");
+        assert!(default_body.contains("OpenCode service: Auto-discovered local OpenCode V2\n"));
+        assert!(default_body.contains("Selected model: OpenCode default\n"));
+        assert!(default_body.contains("No repository source code is fetched or sent"));
+        assert!(default_body.contains("GitLab tokens are never sent to OpenCode"));
+
+        ws.endpoint = "http://127.0.0.1:4096".into();
+        let source_body =
+            format_ai_disclosure_body(&ws, &todo, Action::Source, "anthropic/claude-sonnet-4");
+        assert!(source_body.contains(
+            "OpenCode service: Auto-discovered local OpenCode V2 (fallback: http://127.0.0.1:4096)"
+        ));
+        assert!(source_body.contains("Selected model: anthropic/claude-sonnet-4"));
+        assert!(source_body.contains("Selected read-only source snippets"));
+    }
+
+    #[test]
+    fn settings_save_preserves_legacy_model_and_optional_fallback_endpoint() {
+        let fresh = Workspace::default();
+        assert_eq!(initial_fallback_endpoint(&fresh, true), "");
+
+        let legacy = Workspace {
+            id: 5,
+            name: "Work".into(),
+            base: "https://gitlab.example".into(),
+            project: 0,
+            account_id: 9,
+            enabled: true,
+            auto_read: true,
+            auto_summary: true,
+            auto_source: false,
+            auto_draft: false,
+            global_ai_opt_in: true,
+            remote: String::new(),
+            branch: "main".into(),
+            export_dir: "/tmp/exports".into(),
+            endpoint: "http://127.0.0.1:4096".into(),
+            model: "anthropic/claude-legacy".into(),
+        };
+        assert_eq!(
+            initial_fallback_endpoint(&legacy, false),
+            "http://127.0.0.1:4096"
+        );
+        assert_eq!(format_auto_flags(&legacy), "Read, Summary");
+
+        let saved = build_saved_workspace(
+            &legacy,
+            WorkspaceFormInput {
+                name: "Work Updated".into(),
+                base: "https://gitlab.example".into(),
+                project: 0,
+                enabled: true,
+                auto_read: true,
+                auto_summary: true,
+                auto_source: false,
+                auto_draft: false,
+                ai_acknowledged: true,
+                remote: String::new(),
+                branch_raw: String::new(),
+                export_dir: " /tmp/exports ".into(),
+                endpoint: "  ".into(),
+            },
+        );
+        assert_eq!(saved.id, 5);
+        assert_eq!(saved.model, "anthropic/claude-legacy");
+        assert_eq!(saved.endpoint, "");
+        assert!(saved.global_ai_opt_in);
+
+        // Without a legacy pinned model, automatic AI flags are not advertised as active.
+        let mut without_legacy_model = saved.clone();
+        without_legacy_model.model.clear();
+        assert_eq!(format_auto_flags(&without_legacy_model), "Read");
+
+        // Changing the fallback endpoint on the selected profile with an open item requests a model reload.
+        let todo = sample_todo(201, 42, ResourceKind::Issue, 1, "assigned");
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![legacy.clone()]);
+        state.apply_inbox_loaded(workspace_account_key(&legacy), Ok(vec![todo]));
+        let _ = state.select_todo(0).unwrap();
+        let (_, req) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(req, legacy.id, Ok(vec!["openai/gpt-5".into()])));
+        assert!(state.select_model_by_index(1));
+
+        assert!(state.apply_workspace_saved(saved.clone(), true));
+        assert_eq!(state.model_catalog_status, ModelCatalogStatus::Idle);
+        assert_eq!(state.snapshot_selected_model(), "");
+
+        // Saving again with the same endpoint does not force a model reload.
+        assert!(!state.apply_workspace_saved(saved, true));
     }
 }
