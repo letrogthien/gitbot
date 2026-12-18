@@ -251,22 +251,21 @@ impl GitLab {
                 continue;
             }
 
-            let project_id = raw
-                .project
-                .map(|p| p.id)
-                .or_else(|| raw.target.as_ref().and_then(|t| t.project_id))
+            let project_id = raw.project["id"]
+                .as_u64()
+                .or_else(|| raw.target["project_id"].as_u64())
                 .ok_or_else(|| anyhow!("GitLab todo {} is missing project id", raw.id))?;
-            let iid = raw.target.as_ref().and_then(|t| t.iid).ok_or_else(|| {
+            let iid = raw.target["iid"].as_u64().ok_or_else(|| {
                 anyhow!(
                     "GitLab todo {} is missing target {} iid",
                     raw.id,
                     kind.display().to_ascii_lowercase()
                 )
             })?;
-            let title = raw
-                .target
-                .and_then(|t| t.title)
+            let title = raw.target["title"]
+                .as_str()
                 .filter(|t| !t.is_empty())
+                .map(str::to_owned)
                 .unwrap_or(raw.body);
 
             todos.push(Todo {
@@ -651,30 +650,20 @@ impl std::error::Error for RedirectBlocked {}
 #[derive(Deserialize)]
 struct RawTodo {
     id: u64,
-    project: Option<RawTodoProject>,
+    #[serde(default)]
+    project: serde_json::Value,
     #[serde(default)]
     action_name: String,
     #[serde(default)]
     target_type: String,
-    target: Option<RawTodoTarget>,
+    #[serde(default)]
+    target: serde_json::Value,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     body: String,
     #[serde(default)]
     state: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
-}
-
-#[derive(Deserialize)]
-struct RawTodoProject {
-    id: u64,
-}
-
-#[derive(Deserialize)]
-struct RawTodoTarget {
-    iid: Option<u64>,
-    project_id: Option<u64>,
-    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -710,6 +699,21 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn canonical_instance(base: &str) -> Result<String> {
+    let (api, _) = parse_and_validate_base_url(base)?;
+    let api = api.as_str().trim_end_matches('/');
+    let instance = api
+        .strip_suffix("/api/v4")
+        .context("Invalid GitLab API base path")?;
+    // Keep the full API form if the instance's own subpath would look like an API suffix.
+    Ok(if instance.ends_with("/api/v4") {
+        api
+    } else {
+        instance
+    }
+    .to_owned())
 }
 
 fn parse_and_validate_base_url(base: &str) -> Result<(Url, bool)> {
@@ -1768,6 +1772,26 @@ mod tests {
     }
 
     #[test]
+    fn canonical_instance_unifies_aliases_without_collapsing_real_subpaths() {
+        assert_eq!(
+            canonical_instance(" HTTPS://GitLab.Example:443/api/v4/ ").unwrap(),
+            "https://gitlab.example"
+        );
+        assert_eq!(
+            canonical_instance("https://gitlab.example/gitlab/api/v4/").unwrap(),
+            "https://gitlab.example/gitlab"
+        );
+        assert_eq!(
+            canonical_instance("https://gitlab.example:444/gitlab/").unwrap(),
+            "https://gitlab.example:444/gitlab"
+        );
+        assert_eq!(
+            canonical_instance("https://gitlab.example/api/v4/api/v4/").unwrap(),
+            "https://gitlab.example/api/v4/api/v4"
+        );
+    }
+
+    #[test]
     fn todos_includes_mr_mentions_and_filters_non_mention_mr_actions() {
         let payload = r#"[
             {
@@ -1831,10 +1855,10 @@ mod tests {
             },
             {
                 "id": 208,
-                "project": {"id": 77},
+                "project": {"id": "opaque"},
                 "action_name": "mentioned",
                 "target_type": "Commit",
-                "target": {"iid": 25, "title": "Commit mention ignored"},
+                "target": {"iid": "sha", "title": "Commit mention ignored"},
                 "created_at": "2026-12-18T10:07:00Z"
             }
         ]"#;

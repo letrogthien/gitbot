@@ -1,10 +1,10 @@
-use crate::gitlab::{Issue, Note, ResourceKind, Todo};
+use crate::gitlab::{Issue, Note, ResourceKind, Todo, canonical_instance};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::PathBuf, time::Duration};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Workspace {
@@ -139,7 +139,7 @@ impl Store {
                 PRIMARY KEY(base,account,project,kind,iid)
             );",
         )?;
-        if version < SCHEMA_VERSION {
+        if version < 2 {
             if had_workspace {
                 tx.execute_batch(
                     "CREATE TABLE workspace_migrated (
@@ -170,6 +170,9 @@ impl Store {
                  ORDER BY i.workspace ASC, i.iid ASC",
                 [ResourceKind::Issue.api_segment()],
             )?;
+        }
+        if version < SCHEMA_VERSION {
+            normalize_instances(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -400,6 +403,45 @@ impl Store {
     }
 }
 
+fn normalize_instances(db: &Connection) -> Result<()> {
+    let profiles = db
+        .prepare("SELECT id,base,settings FROM workspace ORDER BY id")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, previous, settings) in profiles {
+        let base = canonical_instance(&previous).context("Invalid saved GitLab instance URL")?;
+        if previous == base {
+            continue;
+        }
+        let mut profile: Workspace = serde_json::from_str(&settings)?;
+        profile.base.clone_from(&base);
+        db.execute("UPDATE workspace SET base=?,settings=? WHERE id=?",
+            params![base, serde_json::to_string(&profile)?, id])
+            .context("Cannot merge GitLab URL aliases: conflicting profiles; no migration changes were saved")?;
+        db.execute("UPDATE target_detail SET base=? WHERE base=?", params![base, previous])
+            .context("Cannot merge GitLab URL aliases: conflicting delivery state; no migration changes were saved")?;
+        db.execute(
+            "UPDATE OR IGNORE account_event SET base=? WHERE base=?",
+            params![base, previous],
+        )?;
+        db.execute("DELETE FROM account_event WHERE base=?", [&previous])?;
+        db.execute(
+            "INSERT INTO account_sync(base,account,synced)
+                    SELECT ?1,account,synced FROM account_sync WHERE base=?2
+                    ON CONFLICT(base,account) DO UPDATE SET synced=max(synced,excluded.synced)",
+            params![base, previous],
+        )?;
+        db.execute("DELETE FROM account_sync WHERE base=?", [&previous])?;
+    }
+    Ok(())
+}
+
 fn account_key(db: &Connection, id: i64) -> Result<(String, u64)> {
     Ok(db.query_row(
         "SELECT base, account FROM workspace WHERE id=?",
@@ -517,7 +559,7 @@ mod tests {
             let w2 = Workspace {
                 id: 2,
                 name: "proj-20".into(),
-                base: "https://gitlab.example".into(),
+                base: "HTTPS://GitLab.Example:443/api/v4/".into(),
                 project: 20,
                 ..Workspace::default()
             };
@@ -737,6 +779,91 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn canonical_migration_keeps_v2_sync_and_rolls_back_profile_conflicts() {
+        let (_dir, store) = make_store();
+        store.init().unwrap();
+        let canonical = store
+            .save(
+                Workspace {
+                    base: "https://gitlab.example".into(),
+                    project: 10,
+                    ..Workspace::default()
+                },
+                7,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let alias = store
+            .save(
+                Workspace {
+                    base: "https://GitLab.Example:443/api/v4".into(),
+                    project: 20,
+                    ..Workspace::default()
+                },
+                7,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let event = sample_todo(1, 20, ResourceKind::Issue, 7, "mentioned");
+        store.discover(canonical.id, vec![event.clone()]).unwrap();
+        store.discover(alias.id, vec![event.clone()]).unwrap();
+        let detail = sample_detail(20, 7, "Comment unknown", Delivery::CommentUnknown);
+        store
+            .record_target(alias.id, 20, ResourceKind::Issue, 7, &detail)
+            .unwrap();
+        let db = store.open().unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        db.execute("UPDATE workspace SET project=10 WHERE id=?", [alias.id])
+            .unwrap();
+        assert!(
+            store
+                .init()
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting profiles")
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.identity(alias.id).unwrap().0, alias.base);
+        db.execute("UPDATE workspace SET project=20 WHERE id=?", [alias.id])
+            .unwrap();
+        let stale = sample_detail(20, 7, "Draft ready", Delivery::Ready);
+        store
+            .record_target(canonical.id, 20, ResourceKind::Issue, 7, &stale)
+            .unwrap();
+        assert!(
+            store
+                .init()
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting delivery state")
+        );
+        assert_eq!(store.identity(alias.id).unwrap().0, alias.base);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.execute("DELETE FROM target_detail WHERE base=?", [&canonical.base])
+            .unwrap();
+        store.init().unwrap();
+        assert_eq!(store.identity(alias.id).unwrap().0, canonical.base);
+        assert_eq!(store.inbox(canonical.id).unwrap().len(), 1);
+        assert!(store.discover(alias.id, vec![event]).unwrap().1);
+        assert!(matches!(
+            store
+                .target_detail(canonical.id, 20, ResourceKind::Issue, 7)
+                .unwrap()
+                .unwrap()
+                .delivery,
+            Delivery::CommentUnknown
+        ));
     }
 
     #[test]

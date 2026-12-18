@@ -80,7 +80,9 @@ const CSS: &str = r#"
 static MENTIONS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^\w./-])@([A-Za-z0-9_.-]+)").expect("valid mention regex"));
 
+type AccountKey = (String, u64);
 type TargetKey = (u64, ResourceKind, u64);
+type AccountTargetKey = (AccountKey, TargetKey);
 
 enum UiEvent {
     WorkspacesLoaded {
@@ -88,15 +90,19 @@ enum UiEvent {
         initial_sync: bool,
     },
     InboxLoaded {
-        workspace_id: i64,
+        account_key: AccountKey,
         result: Result<Vec<Todo>, String>,
     },
     DetailLoaded {
+        request_id: u64,
+        account_key: AccountKey,
         workspace_id: i64,
         todo_id: u64,
+        target_key: TargetKey,
         result: Result<Option<Detail>, String>,
     },
     PollDiscovered {
+        account_key: AccountKey,
         workspace_id: i64,
         workspace_name: String,
         new: Vec<Todo>,
@@ -104,7 +110,7 @@ enum UiEvent {
         inbox: Option<Vec<Todo>>,
     },
     PollFinished {
-        workspace_id: i64,
+        account_key: AccountKey,
         poll_error: Option<String>,
         auto_error: Option<String>,
         inbox: Option<Vec<Todo>>,
@@ -112,32 +118,62 @@ enum UiEvent {
         updated_targets: HashSet<TargetKey>,
     },
     ItemActionFinished {
-        workspace_id: i64,
-        todo_id: u64,
+        account_key: AccountKey,
+        target_key: TargetKey,
         result: Result<(), String>,
         detail: Result<Option<Detail>, String>,
     },
     AcceptFinished {
-        workspace_id: i64,
-        todo_id: u64,
+        account_key: AccountKey,
+        target_key: TargetKey,
         result: Result<(), String>,
         detail: Result<Option<Detail>, String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DetailControls {
+    can_read: bool,
+    can_summary: bool,
+    can_source: bool,
+    can_draft: bool,
+    can_export: bool,
+    can_retry_labels: bool,
+    draft_inputs_enabled: bool,
+    can_accept: bool,
+}
+
+enum ManualPollPlan {
+    Start(Workspace),
+    Paused,
+    AlreadyPolling,
+}
+
+struct PollFinishedOutcome {
+    is_selected_account: bool,
+    detail_to_refresh: Option<(Workspace, Todo, u64)>,
+}
+
+struct ActionFinishedOutcome {
+    is_selected_account: bool,
+    matches_selected_target: bool,
 }
 
 #[derive(Default)]
 struct AppState {
     workspaces: Vec<Workspace>,
     selected_workspace: Option<i64>,
-    inboxes: HashMap<i64, Vec<Todo>>,
+    inboxes: HashMap<AccountKey, Vec<Todo>>,
     selected_todo: Option<(i64, Todo)>,
     current_detail: Option<Detail>,
     detail_loading: bool,
-    polling_workspaces: HashSet<i64>,
-    busy_actions: HashMap<(i64, u64), String>,
-    workspace_errors: HashMap<i64, String>,
-    backoff_until: HashMap<i64, Instant>,
-    consecutive_poll_failures: HashMap<i64, u32>,
+    detail_request_id: u64,
+    polling_accounts: HashMap<AccountKey, i64>,
+    busy_actions: HashMap<AccountTargetKey, String>,
+    account_errors: HashMap<AccountKey, String>,
+    poll_errors: HashMap<AccountKey, String>,
+    backoff_until: HashMap<AccountKey, Instant>,
+    consecutive_poll_failures: HashMap<AccountKey, u32>,
     ai_disclosed_workspaces: HashSet<i64>,
 }
 
@@ -157,14 +193,8 @@ impl AppState {
     }
 
     fn account_is_polling(&self, profile: &Workspace) -> bool {
-        self.account_profiles(profile)
-            .any(|w| self.polling_workspaces.contains(&w.id))
-    }
-
-    fn account_profile_ids(&self, id: i64) -> Vec<i64> {
-        self.workspace_by_id(id)
-            .map(|w| self.account_profiles(&w).map(|w| w.id).collect())
-            .unwrap_or_default()
+        self.polling_accounts
+            .contains_key(&workspace_account_key(profile))
     }
 
     fn selected_workspace_cloned(&self) -> Option<Workspace> {
@@ -172,21 +202,384 @@ impl AppState {
         self.workspaces.iter().find(|w| w.id == id).cloned()
     }
 
+    fn selected_account_key(&self) -> Option<AccountKey> {
+        self.selected_workspace_cloned()
+            .as_ref()
+            .map(workspace_account_key)
+    }
+
+    fn selected_target_key(&self) -> Option<AccountTargetKey> {
+        let (ws_id, todo) = self.selected_todo.as_ref()?;
+        let ws = self.workspace_by_id(*ws_id)?;
+        Some((workspace_account_key(&ws), todo_target_key(todo)))
+    }
+
     fn workspace_by_id(&self, id: i64) -> Option<Workspace> {
         self.workspaces.iter().find(|w| w.id == id).cloned()
     }
 
-    fn is_workspace_busy(&self, workspace_id: i64) -> bool {
-        self.workspace_by_id(workspace_id)
-            .is_some_and(|w| self.account_is_polling(&w))
-            || self
-                .busy_actions
-                .keys()
-                .any(|(ws_id, _)| *ws_id == workspace_id)
+    fn account_error(&self, profile: &Workspace) -> Option<&str> {
+        let key = workspace_account_key(profile);
+        self.account_errors
+            .get(&key)
+            .or_else(|| self.poll_errors.get(&key))
+            .map(String::as_str)
     }
 
-    fn is_todo_busy(&self, workspace_id: i64, todo_id: u64) -> bool {
-        self.busy_actions.contains_key(&(workspace_id, todo_id))
+    fn inbox_for(&self, profile: &Workspace) -> Option<&Vec<Todo>> {
+        self.inboxes.get(&workspace_account_key(profile))
+    }
+
+    fn inbox_count_for(&self, profile: &Workspace) -> Option<usize> {
+        self.inbox_for(profile).map(Vec::len)
+    }
+
+    fn is_target_busy(&self, account: &AccountKey, target: TargetKey) -> bool {
+        self.busy_actions
+            .keys()
+            .any(|(acct, tgt)| acct == account && *tgt == target)
+    }
+
+    fn is_account_busy(&self, account: &AccountKey) -> bool {
+        self.polling_accounts.contains_key(account)
+            || self.busy_actions.keys().any(|(acct, _)| acct == account)
+    }
+
+    fn is_workspace_busy(&self, workspace_id: i64) -> bool {
+        self.workspace_by_id(workspace_id)
+            .is_some_and(|w| self.is_account_busy(&workspace_account_key(&w)))
+    }
+
+    fn is_selected_target_busy(&self) -> bool {
+        self.selected_target_key()
+            .is_some_and(|(account, target)| self.is_target_busy(&account, target))
+    }
+
+    fn detail_controls(&self) -> DetailControls {
+        if self.selected_todo.is_none() || self.detail_loading {
+            return DetailControls {
+                can_read: false,
+                can_summary: false,
+                can_source: false,
+                can_draft: false,
+                can_export: false,
+                can_retry_labels: false,
+                draft_inputs_enabled: false,
+                can_accept: false,
+            };
+        }
+        let can_act = !self.is_selected_target_busy();
+        let has_detail = self.current_detail.is_some();
+        let labels_pending = self
+            .current_detail
+            .as_ref()
+            .is_some_and(Detail::labels_pending);
+        let draft_editable = self
+            .current_detail
+            .as_ref()
+            .is_some_and(Detail::draft_editable);
+        DetailControls {
+            can_read: can_act,
+            can_summary: can_act,
+            can_source: can_act,
+            can_draft: can_act,
+            can_export: can_act && has_detail,
+            can_retry_labels: can_act && labels_pending,
+            draft_inputs_enabled: can_act && draft_editable,
+            can_accept: can_act && draft_editable,
+        }
+    }
+
+    fn bump_detail_request_id(&mut self) -> u64 {
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self.detail_request_id
+    }
+
+    fn clear_selected_todo(&mut self) {
+        self.selected_todo = None;
+        self.current_detail = None;
+        self.detail_loading = false;
+        self.bump_detail_request_id();
+    }
+
+    fn select_workspace(&mut self, workspace_id: i64) -> Option<Workspace> {
+        let ws = self.workspace_by_id(workspace_id)?;
+        if self.selected_workspace == Some(ws.id) {
+            return None;
+        }
+        self.selected_workspace = Some(ws.id);
+        self.clear_selected_todo();
+        Some(ws)
+    }
+
+    fn select_todo(&mut self, idx: usize) -> Option<(Workspace, Todo, u64)> {
+        let ws = self.selected_workspace_cloned()?;
+        let todo = self.inbox_for(&ws)?.get(idx)?.clone();
+        self.selected_todo = Some((ws.id, todo.clone()));
+        self.current_detail = None;
+        self.detail_loading = true;
+        let request_id = self.bump_detail_request_id();
+        Some((ws, todo, request_id))
+    }
+
+    fn dismiss_selected_error(&mut self) -> bool {
+        let Some(key) = self.selected_account_key() else {
+            return false;
+        };
+        let action_error = self.account_errors.remove(&key);
+        let poll_error = self.poll_errors.remove(&key);
+        action_error.is_some() || poll_error.is_some()
+    }
+
+    fn due_poll_profiles(&self, force: bool, now: Instant) -> Vec<Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|ws| {
+                self.poll_profile(ws)
+                    .is_some_and(|leader| leader.id == ws.id)
+            })
+            .filter(|ws| !self.account_is_polling(ws))
+            .filter(|ws| {
+                force
+                    || self
+                        .backoff_until
+                        .get(&workspace_account_key(ws))
+                        .is_none_or(|until| now >= *until)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn prepare_manual_poll(&mut self, ws: &Workspace) -> ManualPollPlan {
+        let key = workspace_account_key(ws);
+        let Some(leader) = self.poll_profile(ws).cloned() else {
+            self.poll_errors.insert(
+                key,
+                "Account monitoring is paused. Enable background sync in Settings to poll."
+                    .to_owned(),
+            );
+            return ManualPollPlan::Paused;
+        };
+        if self.account_is_polling(&leader) {
+            return ManualPollPlan::AlreadyPolling;
+        }
+        self.backoff_until.remove(&key);
+        ManualPollPlan::Start(leader)
+    }
+
+    fn begin_poll(&mut self, ws: &Workspace) -> bool {
+        let key = workspace_account_key(ws);
+        if self.polling_accounts.contains_key(&key) {
+            return false;
+        }
+        self.polling_accounts.insert(key, ws.id);
+        true
+    }
+
+    fn begin_target_action(&mut self, ws: &Workspace, todo: &Todo, label: String) -> bool {
+        let key = (workspace_account_key(ws), todo_target_key(todo));
+        if self.busy_actions.contains_key(&key) {
+            return false;
+        }
+        self.busy_actions.insert(key, label);
+        true
+    }
+
+    fn apply_workspaces_loaded(&mut self, workspaces: Vec<Workspace>) -> Option<Workspace> {
+        let prev_selected = self.selected_workspace;
+        self.workspaces = workspaces;
+        let keep_selected = self
+            .selected_workspace
+            .filter(|id| self.workspaces.iter().any(|w| w.id == *id));
+        self.selected_workspace = keep_selected.or_else(|| self.workspaces.first().map(|w| w.id));
+        if self.selected_workspace != prev_selected {
+            self.clear_selected_todo();
+        }
+        self.selected_workspace_cloned()
+    }
+
+    fn apply_inbox_loaded(
+        &mut self,
+        account_key: AccountKey,
+        result: Result<Vec<Todo>, String>,
+    ) -> bool {
+        match result {
+            Ok(todos) => {
+                self.inboxes.insert(account_key.clone(), todos);
+            }
+            Err(err) => {
+                self.account_errors.insert(account_key.clone(), err);
+            }
+        }
+        self.selected_account_key().as_ref() == Some(&account_key)
+    }
+
+    fn apply_detail_loaded(
+        &mut self,
+        request_id: u64,
+        account_key: AccountKey,
+        workspace_id: i64,
+        todo_id: u64,
+        target_key: TargetKey,
+        result: Result<Option<Detail>, String>,
+    ) -> bool {
+        if request_id != self.detail_request_id {
+            return false;
+        }
+        let matches = self
+            .selected_todo
+            .as_ref()
+            .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id)
+            && self
+                .selected_target_key()
+                .is_some_and(|(acct, tgt)| acct == account_key && tgt == target_key);
+        if !matches {
+            return false;
+        }
+        self.detail_loading = false;
+        match result {
+            Ok(detail) => self.current_detail = detail,
+            Err(err) => {
+                self.account_errors.insert(account_key, err);
+            }
+        }
+        true
+    }
+
+    fn apply_poll_discovered(&mut self, account_key: AccountKey, inbox: Option<Vec<Todo>>) -> bool {
+        if let Some(todos) = inbox {
+            self.inboxes.insert(account_key.clone(), todos);
+        }
+        self.selected_account_key().as_ref() == Some(&account_key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_poll_finished(
+        &mut self,
+        account_key: AccountKey,
+        poll_error: Option<String>,
+        auto_error: Option<String>,
+        inbox: Option<Vec<Todo>>,
+        updated_todo_ids: &[u64],
+        updated_targets: &HashSet<TargetKey>,
+        now: Instant,
+    ) -> PollFinishedOutcome {
+        self.polling_accounts.remove(&account_key);
+
+        if let Some(todos) = inbox {
+            self.inboxes.insert(account_key.clone(), todos);
+        }
+
+        if let Some(err) = poll_error {
+            let failures = self
+                .consecutive_poll_failures
+                .entry(account_key.clone())
+                .and_modify(|n| *n = n.saturating_add(1))
+                .or_insert(1);
+            let backoff = compute_backoff(*failures);
+            self.backoff_until
+                .insert(account_key.clone(), now + backoff);
+            self.poll_errors.insert(
+                account_key.clone(),
+                format!("{err} (backing off {}s)", backoff.as_secs()),
+            );
+        } else {
+            self.consecutive_poll_failures.remove(&account_key);
+            self.backoff_until.remove(&account_key);
+            if let Some(err) = auto_error {
+                self.poll_errors.insert(account_key.clone(), err);
+            } else {
+                self.poll_errors.remove(&account_key);
+            }
+        }
+
+        let is_selected_account = self.selected_account_key().as_ref() == Some(&account_key);
+        let refresh = if is_selected_account {
+            self.selected_todo
+                .as_ref()
+                .filter(|(ws_id, sel)| {
+                    Some(*ws_id) == self.selected_workspace
+                        && !self.is_target_busy(&account_key, todo_target_key(sel))
+                        && (updated_todo_ids.contains(&sel.id)
+                            || updated_targets.contains(&todo_target_key(sel)))
+                })
+                .and_then(|(id, sel)| self.workspace_by_id(*id).map(|ws| (ws, sel.clone())))
+        } else {
+            None
+        };
+        let detail_to_refresh = refresh.map(|(ws, todo)| {
+            let request_id = self.bump_detail_request_id();
+            (ws, todo, request_id)
+        });
+        PollFinishedOutcome {
+            is_selected_account,
+            detail_to_refresh,
+        }
+    }
+
+    fn finish_target_action(
+        &mut self,
+        account_key: AccountKey,
+        target_key: TargetKey,
+        result: Result<(), String>,
+        detail: Result<Option<Detail>, String>,
+    ) -> ActionFinishedOutcome {
+        self.busy_actions.remove(&(account_key.clone(), target_key));
+        let action_failed = match result {
+            Ok(()) => {
+                self.account_errors.remove(&account_key);
+                false
+            }
+            Err(err) => {
+                self.account_errors.insert(account_key.clone(), err);
+                true
+            }
+        };
+        let matches_selected_target = self
+            .selected_target_key()
+            .is_some_and(|(acct, tgt)| acct == account_key && tgt == target_key);
+        if matches_selected_target {
+            self.bump_detail_request_id();
+            self.detail_loading = false;
+            match detail {
+                Ok(loaded) => self.current_detail = loaded,
+                Err(err) => {
+                    // An old Ready draft is not trustworthy after a write or failed refresh.
+                    self.current_detail = None;
+                    if !action_failed {
+                        self.account_errors.insert(account_key.clone(), err);
+                    }
+                }
+            }
+        }
+        let is_selected_account = self.selected_account_key().as_ref() == Some(&account_key);
+        ActionFinishedOutcome {
+            is_selected_account,
+            matches_selected_target,
+        }
+    }
+
+    fn apply_workspace_saved(&mut self, saved: Workspace, ai_acknowledged: bool) {
+        let account_key = workspace_account_key(&saved);
+        if let Some(existing) = self.workspaces.iter_mut().find(|w| w.id == saved.id) {
+            *existing = saved.clone();
+        } else {
+            self.workspaces.push(saved.clone());
+        }
+        let changed_ws = self.selected_workspace != Some(saved.id);
+        self.selected_workspace = Some(saved.id);
+        if changed_ws {
+            self.clear_selected_todo();
+        }
+        if saved.enabled {
+            self.account_errors.remove(&account_key);
+            self.poll_errors.remove(&account_key);
+            self.backoff_until.remove(&account_key);
+            self.consecutive_poll_failures.remove(&account_key);
+        }
+        if ai_acknowledged {
+            self.ai_disclosed_workspaces.insert(saved.id);
+        }
     }
 }
 
@@ -694,9 +1087,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     {
         let ctx = Rc::clone(&ctx);
         dismiss_error_button.connect_clicked(move |_| {
-            let selected = ctx.state.borrow().selected_workspace;
-            if let Some(ws_id) = selected {
-                ctx.state.borrow_mut().workspace_errors.remove(&ws_id);
+            if ctx.state.borrow_mut().dismiss_selected_error() {
                 ctx.render_workspace_header_and_error();
                 ctx.render_sidebar();
             }
@@ -719,16 +1110,12 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
             }
             let next_ws = {
                 let mut state = ctx.state.borrow_mut();
-                let Some(ws) = state.workspaces.get(idx as usize).cloned() else {
+                let Some(ws_id) = state.workspaces.get(idx as usize).map(|w| w.id) else {
                     return;
                 };
-                if state.selected_workspace == Some(ws.id) {
+                let Some(ws) = state.select_workspace(ws_id) else {
                     return;
-                }
-                state.selected_workspace = Some(ws.id);
-                state.selected_todo = None;
-                state.current_detail = None;
-                state.detail_loading = false;
+                };
                 ws
             };
             ctx.render_workspace_header_and_error();
@@ -752,27 +1139,12 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
             if idx < 0 {
                 return;
             }
-            let target = {
-                let mut state = ctx.state.borrow_mut();
-                let Some(ws) = state.selected_workspace_cloned() else {
-                    return;
-                };
-                let Some(todo) = state
-                    .inboxes
-                    .get(&ws.id)
-                    .and_then(|list| list.get(idx as usize))
-                    .cloned()
-                else {
-                    return;
-                };
-                let todo_id = todo.id;
-                state.selected_todo = Some((ws.id, todo));
-                state.current_detail = None;
-                state.detail_loading = true;
-                (ws, todo_id)
+            let Some((ws, todo, request_id)) = ctx.state.borrow_mut().select_todo(idx as usize)
+            else {
+                return;
             };
             ctx.render_detail();
-            ctx.load_detail_async(target.0, target.1);
+            ctx.load_detail_async(ws, todo, request_id);
         });
     }
 
@@ -842,92 +1214,64 @@ impl UiContext {
     }
 
     fn load_inbox_async(self: &Rc<Self>, ws: Workspace) {
+        let account_key = workspace_account_key(&ws);
         let app = self.app.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = app.inbox(&ws).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::InboxLoaded {
-                workspace_id: ws.id,
+                account_key,
                 result,
             });
         });
     }
 
-    fn load_detail_async(self: &Rc<Self>, ws: Workspace, todo_id: u64) {
+    fn load_detail_async(self: &Rc<Self>, ws: Workspace, todo: Todo, request_id: u64) {
+        let account_key = workspace_account_key(&ws);
+        let target_key = todo_target_key(&todo);
+        let todo_id = todo.id;
         let app = self.app.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::DetailLoaded {
+                request_id,
+                account_key,
                 workspace_id: ws.id,
                 todo_id,
+                target_key,
                 result,
             });
         });
     }
 
     fn poll_enabled_workspaces(self: &Rc<Self>, force: bool) {
-        let now = Instant::now();
-        let due: Vec<Workspace> = {
-            let state = self.state.borrow();
-            state
-                .workspaces
-                .iter()
-                .filter(|ws| {
-                    state
-                        .poll_profile(ws)
-                        .is_some_and(|leader| leader.id == ws.id)
-                })
-                .filter(|ws| !state.account_is_polling(ws))
-                .filter(|ws| {
-                    force
-                        || state
-                            .backoff_until
-                            .get(&ws.id)
-                            .is_none_or(|until| now >= *until)
-                })
-                .cloned()
-                .collect()
-        };
-
+        let due = self.state.borrow().due_poll_profiles(force, Instant::now());
         for ws in due {
             self.spawn_workspace_poll(ws);
         }
     }
 
     fn poll_workspace_now(self: &Rc<Self>, ws: Workspace) {
-        let leader = self.state.borrow().poll_profile(&ws).cloned();
-        let Some(leader) = leader else {
-            self.state.borrow_mut().workspace_errors.insert(
-                ws.id,
-                "Account monitoring is paused. Enable background sync in Settings to poll."
-                    .to_owned(),
-            );
-            self.render_workspace_header_and_error();
-            self.render_sidebar();
-            return;
-        };
-        {
-            let mut state = self.state.borrow_mut();
-            state.backoff_until.remove(&leader.id);
-            if state.account_is_polling(&leader) {
-                return;
+        let plan = self.state.borrow_mut().prepare_manual_poll(&ws);
+        match plan {
+            ManualPollPlan::Paused => {
+                self.render_workspace_header_and_error();
+                self.render_sidebar();
             }
+            ManualPollPlan::AlreadyPolling => {}
+            ManualPollPlan::Start(leader) => self.spawn_workspace_poll(leader),
         }
-        self.spawn_workspace_poll(leader);
     }
 
     fn spawn_workspace_poll(self: &Rc<Self>, ws: Workspace) {
-        {
-            let mut state = self.state.borrow_mut();
-            if state.account_is_polling(&ws) {
-                return;
-            }
-            state.polling_workspaces.insert(ws.id);
+        if !self.state.borrow_mut().begin_poll(&ws) {
+            return;
         }
         self.render_busy_indicator();
         self.render_sidebar();
 
+        let account_key = workspace_account_key(&ws);
         let app = self.app.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -935,7 +1279,7 @@ impl UiContext {
                 Ok(poll) => poll,
                 Err(err) => {
                     let _ = tx.send(UiEvent::PollFinished {
-                        workspace_id: ws.id,
+                        account_key,
                         poll_error: Some(format!("{err:#}")),
                         auto_error: None,
                         inbox: None,
@@ -949,6 +1293,7 @@ impl UiContext {
             let inbox_after_poll = app.inbox(&ws).ok();
             let new_events = poll.new;
             let _ = tx.send(UiEvent::PollDiscovered {
+                account_key: account_key.clone(),
                 workspace_id: ws.id,
                 workspace_name: ws.name.clone(),
                 new: new_events.clone(),
@@ -976,7 +1321,7 @@ impl UiContext {
 
             let inbox_after_auto = app.inbox(&ws).ok();
             let _ = tx.send(UiEvent::PollFinished {
-                workspace_id: ws.id,
+                account_key,
                 poll_error: None,
                 auto_error: (!auto_errors.is_empty()).then(|| auto_errors.join("\n")),
                 inbox: inbox_after_auto,
@@ -995,7 +1340,10 @@ impl UiContext {
             let Some((todo_ws_id, todo)) = state.selected_todo.as_ref() else {
                 return;
             };
-            if *todo_ws_id != ws.id || state.is_todo_busy(ws.id, todo.id) {
+            if *todo_ws_id != ws.id
+                || state.detail_loading
+                || state.is_target_busy(&workspace_account_key(&ws), todo_target_key(todo))
+            {
                 return;
             }
             let needs_disclosure =
@@ -1012,17 +1360,19 @@ impl UiContext {
 
     fn spawn_item_action(self: &Rc<Self>, ws: Workspace, todo: Todo, action: Action) {
         let todo_id = todo.id;
+        let account_key = workspace_account_key(&ws);
+        let target_key = todo_target_key(&todo);
         let label = format!(
             "{} {}...",
             action_display_name(action),
             format_todo_locator(&todo)
         );
+        if !self
+            .state
+            .borrow_mut()
+            .begin_target_action(&ws, &todo, label)
         {
-            let mut state = self.state.borrow_mut();
-            if state.is_todo_busy(ws.id, todo_id) {
-                return;
-            }
-            state.busy_actions.insert((ws.id, todo_id), label);
+            return;
         }
         self.render_busy_indicator();
         self.render_sidebar();
@@ -1036,8 +1386,8 @@ impl UiContext {
                 .map_err(|err| format!("{err:#}"));
             let detail = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::ItemActionFinished {
-                workspace_id: ws.id,
-                todo_id,
+                account_key,
+                target_key,
                 result,
                 detail,
             });
@@ -1053,10 +1403,19 @@ impl UiContext {
             let Some((todo_ws_id, todo)) = state.selected_todo.as_ref() else {
                 return;
             };
-            if *todo_ws_id != ws.id || state.is_todo_busy(ws.id, todo.id) {
+            if *todo_ws_id != ws.id
+                || state.detail_loading
+                || state.is_target_busy(&workspace_account_key(&ws), todo_target_key(todo))
+            {
                 return;
             }
-            let Some(draft) = state.current_detail.as_ref().and_then(|d| d.draft.as_ref()) else {
+            let Some(detail) = state.current_detail.as_ref() else {
+                return;
+            };
+            if !detail.draft_editable() {
+                return;
+            }
+            let Some(draft) = detail.draft.as_ref() else {
                 return;
             };
             (ws, todo.clone(), draft.expected_labels.clone())
@@ -1080,18 +1439,18 @@ impl UiContext {
 
     fn spawn_accept_draft(self: &Rc<Self>, ws: Workspace, todo: Todo, draft: Draft) {
         let todo_id = todo.id;
+        let account_key = workspace_account_key(&ws);
+        let target_key = todo_target_key(&todo);
+        let label = format!(
+            "Sending approved reply for {}...",
+            format_todo_locator(&todo)
+        );
+        if !self
+            .state
+            .borrow_mut()
+            .begin_target_action(&ws, &todo, label)
         {
-            let mut state = self.state.borrow_mut();
-            if state.is_todo_busy(ws.id, todo_id) {
-                return;
-            }
-            state.busy_actions.insert(
-                (ws.id, todo_id),
-                format!(
-                    "Sending approved reply for {}...",
-                    format_todo_locator(&todo)
-                ),
-            );
+            return;
         }
         self.render_busy_indicator();
         self.render_sidebar();
@@ -1105,8 +1464,8 @@ impl UiContext {
                 .map_err(|err| format!("{err:#}"));
             let detail = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::AcceptFinished {
-                workspace_id: ws.id,
-                todo_id,
+                account_key,
+                target_key,
                 result,
                 detail,
             });
@@ -1120,16 +1479,7 @@ impl UiContext {
                 initial_sync,
             } => match result {
                 Ok(workspaces) => {
-                    let selected_ws = {
-                        let mut state = self.state.borrow_mut();
-                        state.workspaces = workspaces;
-                        let keep_selected = state
-                            .selected_workspace
-                            .filter(|id| state.workspaces.iter().any(|w| w.id == *id));
-                        state.selected_workspace =
-                            keep_selected.or_else(|| state.workspaces.first().map(|w| w.id));
-                        state.selected_workspace_cloned()
-                    };
+                    let selected_ws = self.state.borrow_mut().apply_workspaces_loaded(workspaces);
                     self.render_sidebar();
                     self.render_workspace_header_and_error();
                     self.render_inbox();
@@ -1151,21 +1501,13 @@ impl UiContext {
             },
 
             UiEvent::InboxLoaded {
-                workspace_id,
+                account_key,
                 result,
             } => {
-                let is_selected = {
-                    let mut state = self.state.borrow_mut();
-                    match result {
-                        Ok(todos) => {
-                            state.inboxes.insert(workspace_id, todos);
-                        }
-                        Err(err) => {
-                            state.workspace_errors.insert(workspace_id, err);
-                        }
-                    }
-                    state.selected_workspace == Some(workspace_id)
-                };
+                let is_selected = self
+                    .state
+                    .borrow_mut()
+                    .apply_inbox_loaded(account_key, result);
                 self.render_sidebar();
                 if is_selected {
                     self.render_workspace_header_and_error();
@@ -1174,34 +1516,29 @@ impl UiContext {
             }
 
             UiEvent::DetailLoaded {
+                request_id,
+                account_key,
                 workspace_id,
                 todo_id,
+                target_key,
                 result,
             } => {
-                let matches_selection = {
-                    let mut state = self.state.borrow_mut();
-                    let matches = state
-                        .selected_todo
-                        .as_ref()
-                        .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id);
-                    if matches {
-                        state.detail_loading = false;
-                        match result {
-                            Ok(detail) => state.current_detail = detail,
-                            Err(err) => {
-                                state.workspace_errors.insert(workspace_id, err);
-                            }
-                        }
-                    }
-                    matches
-                };
-                if matches_selection {
+                let applied = self.state.borrow_mut().apply_detail_loaded(
+                    request_id,
+                    account_key,
+                    workspace_id,
+                    todo_id,
+                    target_key,
+                    result,
+                );
+                if applied {
                     self.render_workspace_header_and_error();
                     self.render_detail();
                 }
             }
 
             UiEvent::PollDiscovered {
+                account_key,
                 workspace_id,
                 workspace_name,
                 new,
@@ -1213,18 +1550,10 @@ impl UiContext {
                         self.send_todo_notification(workspace_id, &workspace_name, todo);
                     }
                 }
-                let is_selected = {
-                    let mut state = self.state.borrow_mut();
-                    let profiles = state.account_profile_ids(workspace_id);
-                    if let Some(todos) = inbox {
-                        for id in &profiles {
-                            state.inboxes.insert(*id, todos.clone());
-                        }
-                    }
-                    state
-                        .selected_workspace
-                        .is_some_and(|id| profiles.contains(&id))
-                };
+                let is_selected = self
+                    .state
+                    .borrow_mut()
+                    .apply_poll_discovered(account_key, inbox);
                 self.render_sidebar();
                 if is_selected {
                     self.render_inbox();
@@ -1232,158 +1561,59 @@ impl UiContext {
             }
 
             UiEvent::PollFinished {
-                workspace_id,
+                account_key,
                 poll_error,
                 auto_error,
                 inbox,
                 updated_todo_ids,
                 updated_targets,
             } => {
-                let (is_selected, detail_to_refresh) = {
-                    let mut state = self.state.borrow_mut();
-                    state.polling_workspaces.remove(&workspace_id);
-                    let profiles = state.account_profile_ids(workspace_id);
-
-                    if let Some(todos) = inbox {
-                        for id in &profiles {
-                            state.inboxes.insert(*id, todos.clone());
-                        }
-                    }
-
-                    if let Some(err) = poll_error {
-                        let failures = state
-                            .consecutive_poll_failures
-                            .entry(workspace_id)
-                            .and_modify(|n| *n = n.saturating_add(1))
-                            .or_insert(1);
-                        let backoff = compute_backoff(*failures);
-                        state
-                            .backoff_until
-                            .insert(workspace_id, Instant::now() + backoff);
-                        state.workspace_errors.insert(
-                            workspace_id,
-                            format!("{err} (backing off {}s)", backoff.as_secs()),
-                        );
-                    } else {
-                        state.consecutive_poll_failures.remove(&workspace_id);
-                        state.backoff_until.remove(&workspace_id);
-                        if let Some(err) = auto_error {
-                            state.workspace_errors.insert(workspace_id, err);
-                        } else {
-                            state.workspace_errors.remove(&workspace_id);
-                        }
-                    }
-
-                    let is_selected = state
-                        .selected_workspace
-                        .is_some_and(|id| profiles.contains(&id));
-                    let refresh = if is_selected {
-                        state
-                            .selected_todo
-                            .as_ref()
-                            .filter(|(ws_id, sel)| {
-                                Some(*ws_id) == state.selected_workspace
-                                    && (updated_todo_ids.contains(&sel.id)
-                                        || updated_targets.contains(&todo_target_key(sel)))
-                            })
-                            .and_then(|(id, sel)| state.workspace_by_id(*id).map(|ws| (ws, sel.id)))
-                    } else {
-                        None
-                    };
-                    (is_selected, refresh)
-                };
+                let outcome = self.state.borrow_mut().apply_poll_finished(
+                    account_key,
+                    poll_error,
+                    auto_error,
+                    inbox,
+                    &updated_todo_ids,
+                    &updated_targets,
+                    Instant::now(),
+                );
 
                 self.render_busy_indicator();
                 self.render_sidebar();
-                if is_selected {
+                if outcome.is_selected_account {
                     self.render_workspace_header_and_error();
                     self.render_inbox();
                 }
-                if let Some((ws, todo_id)) = detail_to_refresh {
-                    self.load_detail_async(ws, todo_id);
+                if let Some((ws, todo, request_id)) = outcome.detail_to_refresh {
+                    self.load_detail_async(ws, todo, request_id);
                 }
             }
 
             UiEvent::ItemActionFinished {
-                workspace_id,
-                todo_id,
+                account_key,
+                target_key,
                 result,
                 detail,
-            } => {
-                let (is_selected_ws, matches_todo) = {
-                    let mut state = self.state.borrow_mut();
-                    state.busy_actions.remove(&(workspace_id, todo_id));
-                    match result {
-                        Ok(()) => {
-                            state.workspace_errors.remove(&workspace_id);
-                        }
-                        Err(err) => {
-                            state.workspace_errors.insert(workspace_id, err);
-                        }
-                    }
-                    let matches = state
-                        .selected_todo
-                        .as_ref()
-                        .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id);
-                    if matches {
-                        match detail {
-                            Ok(loaded) => state.current_detail = loaded,
-                            Err(err) => {
-                                state.workspace_errors.insert(workspace_id, err);
-                            }
-                        }
-                    }
-                    (state.selected_workspace == Some(workspace_id), matches)
-                };
-
-                self.render_busy_indicator();
-                self.render_sidebar();
-                if is_selected_ws {
-                    self.render_workspace_header_and_error();
-                }
-                if matches_todo {
-                    self.render_detail();
-                }
             }
-
-            UiEvent::AcceptFinished {
-                workspace_id,
-                todo_id,
+            | UiEvent::AcceptFinished {
+                account_key,
+                target_key,
                 result,
                 detail,
             } => {
-                let (is_selected_ws, matches_todo) = {
-                    let mut state = self.state.borrow_mut();
-                    state.busy_actions.remove(&(workspace_id, todo_id));
-                    match result {
-                        Ok(()) => {
-                            state.workspace_errors.remove(&workspace_id);
-                        }
-                        Err(err) => {
-                            state.workspace_errors.insert(workspace_id, err);
-                        }
-                    }
-                    let matches = state
-                        .selected_todo
-                        .as_ref()
-                        .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id);
-                    if matches {
-                        match detail {
-                            Ok(loaded) => state.current_detail = loaded,
-                            Err(err) => {
-                                state.workspace_errors.insert(workspace_id, err);
-                            }
-                        }
-                    }
-                    (state.selected_workspace == Some(workspace_id), matches)
-                };
+                let outcome = self.state.borrow_mut().finish_target_action(
+                    account_key,
+                    target_key,
+                    result,
+                    detail,
+                );
 
                 self.render_busy_indicator();
                 self.render_sidebar();
-                if is_selected_ws {
+                if outcome.is_selected_account {
                     self.render_workspace_header_and_error();
                 }
-                if matches_todo {
+                if outcome.matches_selected_target {
                     self.render_detail();
                 }
             }
@@ -1400,27 +1630,9 @@ impl UiContext {
     }
 
     fn on_workspace_saved(self: &Rc<Self>, saved: Workspace, ai_acknowledged: bool) {
-        {
-            let mut state = self.state.borrow_mut();
-            if let Some(existing) = state.workspaces.iter_mut().find(|w| w.id == saved.id) {
-                *existing = saved.clone();
-            } else {
-                state.workspaces.push(saved.clone());
-            }
-            let changed_ws = state.selected_workspace != Some(saved.id);
-            state.selected_workspace = Some(saved.id);
-            if changed_ws {
-                state.selected_todo = None;
-                state.current_detail = None;
-                state.detail_loading = false;
-            }
-            state.workspace_errors.remove(&saved.id);
-            state.backoff_until.remove(&saved.id);
-            state.consecutive_poll_failures.remove(&saved.id);
-            if ai_acknowledged {
-                state.ai_disclosed_workspaces.insert(saved.id);
-            }
-        }
+        self.state
+            .borrow_mut()
+            .apply_workspace_saved(saved.clone(), ai_acknowledged);
         self.render_sidebar();
         self.render_workspace_header_and_error();
         self.render_inbox();
@@ -1436,10 +1648,10 @@ impl UiContext {
             let state = self.state.borrow();
             if let Some(label) = state.busy_actions.values().next() {
                 Some(label.clone())
-            } else if !state.polling_workspaces.is_empty() {
-                let count = state.polling_workspaces.len();
+            } else if !state.polling_accounts.is_empty() {
+                let count = state.polling_accounts.len();
                 if count == 1 {
-                    let ws_id = *state.polling_workspaces.iter().next().unwrap();
+                    let ws_id = *state.polling_accounts.values().next().unwrap();
                     let name = state
                         .workspace_by_id(ws_id)
                         .map(|w| w.name)
@@ -1486,8 +1698,8 @@ impl UiContext {
                     project: ws.project,
                     enabled: ws.enabled,
                     busy: state.is_workspace_busy(ws.id),
-                    error: state.workspace_errors.get(&ws.id).cloned(),
-                    event_count: state.inboxes.get(&ws.id).map(Vec::len),
+                    error: state.account_error(ws).map(str::to_owned),
+                    event_count: state.inbox_count_for(ws),
                 })
                 .collect();
             (rows, state.selected_workspace)
@@ -1567,13 +1779,8 @@ impl UiContext {
             let leader = ws.as_ref().and_then(|w| state.poll_profile(w)).cloned();
             let error = ws
                 .as_ref()
-                .and_then(|w| state.workspace_errors.get(&w.id))
-                .or_else(|| {
-                    leader
-                        .as_ref()
-                        .and_then(|w| state.workspace_errors.get(&w.id))
-                })
-                .cloned();
+                .and_then(|w| state.account_error(w))
+                .map(str::to_owned);
             (ws, leader, error)
         };
 
@@ -1613,8 +1820,8 @@ impl UiContext {
         let (todos, selected_todo_id) = {
             let state = self.state.borrow();
             let todos = state
-                .selected_workspace
-                .and_then(|id| state.inboxes.get(&id).cloned())
+                .selected_workspace_cloned()
+                .and_then(|ws| state.inbox_for(&ws).cloned())
                 .unwrap_or_default();
             let selected_todo_id = state.selected_todo.as_ref().map(|(_, todo)| todo.id);
             (todos, selected_todo_id)
@@ -1676,17 +1883,14 @@ impl UiContext {
     }
 
     fn render_detail(&self) {
-        let (selected, detail, loading, todo_busy) = {
+        let (selected, detail, loading, target_busy, controls) = {
             let state = self.state.borrow();
-            let selected = state.selected_todo.clone();
-            let todo_busy = selected
-                .as_ref()
-                .is_some_and(|(ws_id, todo)| state.is_todo_busy(*ws_id, todo.id));
             (
-                selected,
+                state.selected_todo.clone(),
                 state.current_detail.clone(),
                 state.detail_loading,
-                todo_busy,
+                state.is_selected_target_busy(),
+                state.detail_controls(),
             )
         };
 
@@ -1699,14 +1903,26 @@ impl UiContext {
         self.widgets.detail_empty.set_visible(false);
         self.widgets.detail_container.set_visible(true);
 
-        let can_act = !loading && !todo_busy;
-        self.widgets.btn_read.set_sensitive(can_act);
-        self.widgets.btn_summary.set_sensitive(can_act);
-        self.widgets.btn_source.set_sensitive(can_act);
-        self.widgets.btn_draft.set_sensitive(can_act);
+        self.widgets.btn_read.set_sensitive(controls.can_read);
+        self.widgets.btn_summary.set_sensitive(controls.can_summary);
+        self.widgets.btn_source.set_sensitive(controls.can_source);
+        self.widgets.btn_draft.set_sensitive(controls.can_draft);
+        self.widgets.btn_export.set_sensitive(controls.can_export);
         self.widgets
-            .btn_export
-            .set_sensitive(can_act && detail.is_some());
+            .btn_retry_labels
+            .set_sensitive(controls.can_retry_labels);
+        self.widgets
+            .draft_comment_view
+            .set_editable(controls.draft_inputs_enabled);
+        self.widgets
+            .draft_add_entry
+            .set_sensitive(controls.draft_inputs_enabled);
+        self.widgets
+            .draft_remove_entry
+            .set_sensitive(controls.draft_inputs_enabled);
+        self.widgets
+            .accept_button
+            .set_sensitive(controls.can_accept);
 
         let target_label = format_todo_target(&todo);
 
@@ -1717,8 +1933,16 @@ impl UiContext {
             self.widgets.issue_link.set_visible(false);
             self.widgets.issue_labels.set_text("");
             self.widgets.status_box.set_visible(false);
-            self.widgets.btn_retry_labels.set_sensitive(false);
-            self.widgets.accept_button.set_sensitive(false);
+            self.widgets
+                .btn_retry_labels
+                .remove_css_class("suggested-action");
+            self.widgets.draft_comment_view.buffer().set_text("");
+            self.widgets
+                .draft_mentions_label
+                .set_text("Detected mentions: (none)");
+            self.widgets.draft_add_entry.set_text("");
+            self.widgets.draft_remove_entry.set_text("");
+            self.widgets.draft_baseline_label.set_text("(none)");
             return;
         }
 
@@ -1750,9 +1974,6 @@ impl UiContext {
             }
 
             let labels_pending = detail.labels_pending();
-            self.widgets
-                .btn_retry_labels
-                .set_sensitive(can_act && labels_pending);
             if labels_pending {
                 self.widgets
                     .btn_retry_labels
@@ -1813,18 +2034,14 @@ impl UiContext {
                         .set_text(&draft.expected_labels.join(", "));
                 }
 
-                let send_blocked = !detail.draft_editable();
-                self.widgets.draft_comment_view.set_editable(!send_blocked);
-                self.widgets.draft_add_entry.set_sensitive(!send_blocked);
-                self.widgets.draft_remove_entry.set_sensitive(!send_blocked);
-                self.widgets
-                    .accept_button
-                    .set_sensitive(can_act && !send_blocked);
-
-                if send_blocked {
+                if !detail.draft_editable() {
                     self.widgets
                         .draft_hint_label
                         .set_text(&format!("Draft delivery status: {}", detail.status));
+                } else if target_busy {
+                    self.widgets.draft_hint_label.set_text(
+                        "Action in progress for this target. Editing and sending are disabled until it finishes.",
+                    );
                 } else {
                     self.widgets.draft_hint_label.set_text(
                         "Local dry run only. Edit comment or labels below, then click Accept & Send to publish to GitLab.",
@@ -1838,10 +2055,6 @@ impl UiContext {
                 self.widgets.draft_add_entry.set_text("");
                 self.widgets.draft_remove_entry.set_text("");
                 self.widgets.draft_baseline_label.set_text("(none)");
-                self.widgets.draft_comment_view.set_editable(false);
-                self.widgets.draft_add_entry.set_sensitive(false);
-                self.widgets.draft_remove_entry.set_sensitive(false);
-                self.widgets.accept_button.set_sensitive(false);
                 self.widgets.draft_hint_label.set_text(
                     "No reply draft yet. Click 'Draft Reply (AI)' to prepare a local preview before accepting.",
                 );
@@ -1855,7 +2068,6 @@ impl UiContext {
                 .issue_labels
                 .set_text("Target details not loaded yet.");
             self.widgets.status_box.set_visible(false);
-            self.widgets.btn_retry_labels.set_sensitive(false);
             self.widgets
                 .btn_retry_labels
                 .remove_css_class("suggested-action");
@@ -1878,10 +2090,6 @@ impl UiContext {
             self.widgets.draft_add_entry.set_text("");
             self.widgets.draft_remove_entry.set_text("");
             self.widgets.draft_baseline_label.set_text("(none)");
-            self.widgets.draft_comment_view.set_editable(false);
-            self.widgets.draft_add_entry.set_sensitive(false);
-            self.widgets.draft_remove_entry.set_sensitive(false);
-            self.widgets.accept_button.set_sensitive(false);
             self.widgets.draft_hint_label.set_text(
                 "No reply draft yet. Click 'Draft Reply (AI)' to prepare a local preview before accepting.",
             );
@@ -2383,7 +2591,11 @@ fn action_display_name(action: Action) -> &'static str {
     }
 }
 
-fn todo_target_key(todo: &Todo) -> (u64, ResourceKind, u64) {
+fn workspace_account_key(ws: &Workspace) -> AccountKey {
+    (ws.base.clone(), ws.account_id)
+}
+
+fn todo_target_key(todo: &Todo) -> TargetKey {
     (todo.project_id, todo.kind, todo.iid)
 }
 
@@ -2533,6 +2745,69 @@ fn compute_backoff(failures: u32) -> Duration {
 mod tests {
     use super::*;
 
+    fn sample_workspace(id: i64, base: &str, account_id: u64, project: u64) -> Workspace {
+        Workspace {
+            id,
+            name: format!("ws-{id}"),
+            base: base.into(),
+            project,
+            account_id,
+            enabled: true,
+            ..Workspace::default()
+        }
+    }
+
+    fn sample_todo(id: u64, project_id: u64, kind: ResourceKind, iid: u64, action: &str) -> Todo {
+        Todo {
+            id,
+            project_id,
+            kind,
+            iid,
+            title: format!("{kind} {project_id}#{iid}"),
+            action: action.into(),
+            created_at: "2026-12-18T10:00:00Z".into(),
+        }
+    }
+
+    fn sample_detail(
+        project_id: u64,
+        iid: u64,
+        summary: &str,
+        status: &str,
+        draft_comment: Option<&str>,
+        delivery: serde_json::Value,
+    ) -> Detail {
+        let draft = draft_comment.map(|comment| {
+            serde_json::json!({
+                "comment": comment,
+                "add": ["triaged"],
+                "remove": [],
+                "expected_labels": ["bug"]
+            })
+        });
+        serde_json::from_value(serde_json::json!({
+            "issue": {
+                "iid": iid,
+                "project_id": project_id,
+                "moved_to_id": null,
+                "title": format!("Item {project_id}#{iid}"),
+                "description": "Description",
+                "web_url": format!("https://gitlab.example/p/{project_id}/-/{iid}"),
+                "labels": ["bug"],
+                "author": { "id": 1, "username": "alice" },
+                "assignees": []
+            },
+            "notes": [],
+            "summary": summary,
+            "source": "",
+            "draft": draft,
+            "export_path": "",
+            "status": status,
+            "delivery": delivery
+        }))
+        .expect("valid test detail JSON")
+    }
+
     #[test]
     fn profiles_share_one_poller_per_instance_and_account() {
         let profile = Workspace {
@@ -2559,21 +2834,539 @@ mod tests {
         let mut state = AppState {
             workspaces: vec![
                 profile.clone(),
-                connection,
+                connection.clone(),
                 other_user.clone(),
                 other_instance.clone(),
             ],
             ..AppState::default()
         };
         assert_eq!(state.poll_profile(&profile).unwrap().id, 2);
-        assert_eq!(state.account_profile_ids(1), vec![1, 2]);
+        assert_eq!(
+            state
+                .account_profiles(&profile)
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(state.poll_profile(&other_user).unwrap().id, 3);
         assert_eq!(state.poll_profile(&other_instance).unwrap().id, 4);
-        state.polling_workspaces.insert(2);
+        assert!(state.begin_poll(&connection));
+        assert!(!state.begin_poll(&profile));
         assert!(state.account_is_polling(&profile));
         assert!(!state.account_is_polling(&other_user));
         state.workspaces[1].enabled = false;
         assert_eq!(state.poll_profile(&profile).unwrap().id, 1);
+    }
+
+    #[test]
+    fn polling_errors_and_backoff_are_keyed_by_account_and_dismissible_from_sibling() {
+        let base = "https://gitlab.example";
+        let leader = sample_workspace(1, base, 7, 0);
+        let sibling = sample_workspace(2, base, 7, 42);
+        let other_account = sample_workspace(3, base, 8, 0);
+        let other_instance = sample_workspace(4, "https://gitlab.other", 7, 0);
+
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![
+            leader.clone(),
+            sibling.clone(),
+            other_account.clone(),
+            other_instance.clone(),
+        ]);
+
+        let t0 = Instant::now();
+        assert!(state.begin_poll(&leader));
+        let outcome = state.apply_poll_finished(
+            workspace_account_key(&leader),
+            Some("HTTP 503".into()),
+            None,
+            None,
+            &[],
+            &HashSet::new(),
+            t0,
+        );
+        assert!(outcome.is_selected_account);
+
+        // Error is shared across sibling profiles of the same account and isolated from others.
+        assert_eq!(
+            state.account_error(&leader),
+            Some("HTTP 503 (backing off 60s)")
+        );
+        assert_eq!(
+            state.account_error(&sibling),
+            Some("HTTP 503 (backing off 60s)")
+        );
+        assert_eq!(state.account_error(&other_account), None);
+        assert_eq!(state.account_error(&other_instance), None);
+
+        // Disabling the old leader promotes sibling, which must still obey the account backoff.
+        let mut disabled_leader = leader.clone();
+        disabled_leader.enabled = false;
+        state.apply_workspace_saved(disabled_leader, false);
+        assert_eq!(state.poll_profile(&sibling).unwrap().id, sibling.id);
+
+        let due_before: Vec<i64> = state
+            .due_poll_profiles(false, t0 + Duration::from_secs(30))
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(due_before, vec![other_account.id, other_instance.id]);
+
+        // Once backoff elapses, sibling polls and a second failure escalates to 120s.
+        let t1 = t0 + Duration::from_secs(60);
+        let due_after: Vec<i64> = state
+            .due_poll_profiles(false, t1)
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(
+            due_after,
+            vec![sibling.id, other_account.id, other_instance.id]
+        );
+        assert!(state.begin_poll(&sibling));
+        state.apply_poll_finished(
+            workspace_account_key(&sibling),
+            Some("HTTP 503 again".into()),
+            None,
+            None,
+            &[],
+            &HashSet::new(),
+            t1,
+        );
+        assert_eq!(
+            state.account_error(&leader),
+            Some("HTTP 503 again (backing off 120s)")
+        );
+        assert_eq!(
+            state.account_error(&sibling),
+            Some("HTTP 503 again (backing off 120s)")
+        );
+
+        // Dismissing from the sibling profile clears the error for every profile on that account.
+        assert!(state.select_workspace(sibling.id).is_some());
+        assert!(state.dismiss_selected_error());
+        assert_eq!(state.account_error(&leader), None);
+        assert_eq!(state.account_error(&sibling), None);
+        assert!(!state.dismiss_selected_error());
+
+        // Manual sync from a sibling clears backoff and starts the active account leader.
+        match state.prepare_manual_poll(&leader) {
+            ManualPollPlan::Start(chosen) => assert_eq!(chosen.id, sibling.id),
+            _ => panic!("expected manual sync to start sibling leader"),
+        }
+        assert!(state.begin_poll(&sibling));
+        let ok_outcome = state.apply_poll_finished(
+            workspace_account_key(&sibling),
+            None,
+            None,
+            Some(vec![]),
+            &[],
+            &HashSet::new(),
+            t1 + Duration::from_secs(5),
+        );
+        assert!(ok_outcome.is_selected_account);
+        assert!(
+            !state
+                .consecutive_poll_failures
+                .contains_key(&workspace_account_key(&leader))
+        );
+        assert!(
+            !state
+                .backoff_until
+                .contains_key(&workspace_account_key(&leader))
+        );
+    }
+
+    #[test]
+    fn busy_target_disables_controls_and_refreshes_draft_across_sibling_todos_and_profiles() {
+        let base = "https://gitlab.example";
+        let p1 = sample_workspace(1, base, 7, 0);
+        let p2 = sample_workspace(2, base, 7, 42);
+        let other_acct = sample_workspace(3, base, 8, 42);
+
+        let todo_assigned = sample_todo(101, 42, ResourceKind::Issue, 10, "assigned");
+        let todo_mentioned = sample_todo(102, 42, ResourceKind::Issue, 10, "mentioned");
+        let todo_mr = sample_todo(103, 42, ResourceKind::MergeRequest, 10, "mentioned");
+
+        let ready_detail = sample_detail(
+            42,
+            10,
+            "Initial summary",
+            "",
+            Some("Draft reply"),
+            serde_json::json!("Ready"),
+        );
+        let done_detail = sample_detail(
+            42,
+            10,
+            "Initial summary",
+            "Comment sent.",
+            Some("Draft reply"),
+            serde_json::json!("Done"),
+        );
+        let updated_draft_detail = sample_detail(
+            42,
+            10,
+            "Refreshed summary",
+            "",
+            Some("Updated draft"),
+            serde_json::json!("Ready"),
+        );
+
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![p1.clone(), p2.clone(), other_acct.clone()]);
+        state.apply_inbox_loaded(
+            workspace_account_key(&p1),
+            Ok(vec![
+                todo_assigned.clone(),
+                todo_mentioned.clone(),
+                todo_mr.clone(),
+            ]),
+        );
+        state.apply_inbox_loaded(
+            workspace_account_key(&other_acct),
+            Ok(vec![todo_assigned.clone()]),
+        );
+
+        // Select Todo #101 on Profile 1 and start Accept on target (42, Issue, 10).
+        let (_, _, req1) = state.select_todo(0).unwrap();
+        assert!(state.apply_detail_loaded(
+            req1,
+            workspace_account_key(&p1),
+            p1.id,
+            todo_assigned.id,
+            todo_target_key(&todo_assigned),
+            Ok(Some(ready_detail.clone())),
+        ));
+        assert!(state.detail_controls().can_accept);
+        assert!(state.detail_controls().draft_inputs_enabled);
+
+        assert!(state.begin_target_action(&p1, &todo_assigned, "Sending...".into()));
+        assert!(state.is_workspace_busy(p1.id));
+        assert!(state.is_workspace_busy(p2.id));
+        assert!(!state.is_workspace_busy(other_acct.id));
+
+        // Duplicate starts on sibling Todo or sibling profile for the same target are blocked,
+        // while a distinct target (MR !10) or distinct account is allowed.
+        assert!(!state.begin_target_action(&p1, &todo_mentioned, "Dup".into()));
+        assert!(!state.begin_target_action(&p2, &todo_assigned, "Dup".into()));
+        assert!(!state.begin_target_action(&p2, &todo_mentioned, "Dup".into()));
+        assert!(state.begin_target_action(&other_acct, &todo_assigned, "Other acct".into()));
+        state.finish_target_action(
+            workspace_account_key(&other_acct),
+            todo_target_key(&todo_assigned),
+            Ok(()),
+            Ok(None),
+        );
+
+        // Selecting another Todo (#102) for the same target on Profile 1 keeps all controls disabled.
+        let (_, _, req2) = state.select_todo(1).unwrap();
+        assert!(state.apply_detail_loaded(
+            req2,
+            workspace_account_key(&p1),
+            p1.id,
+            todo_mentioned.id,
+            todo_target_key(&todo_mentioned),
+            Ok(Some(ready_detail.clone())),
+        ));
+        let disabled = DetailControls {
+            can_read: false,
+            can_summary: false,
+            can_source: false,
+            can_draft: false,
+            can_export: false,
+            can_retry_labels: false,
+            draft_inputs_enabled: false,
+            can_accept: false,
+        };
+        assert!(state.is_selected_target_busy());
+        assert_eq!(state.detail_controls(), disabled);
+
+        // Selecting a different target (MR !10) on the same account is NOT blocked.
+        let (_, _, req_mr) = state.select_todo(2).unwrap();
+        assert!(state.apply_detail_loaded(
+            req_mr,
+            workspace_account_key(&p1),
+            p1.id,
+            todo_mr.id,
+            todo_target_key(&todo_mr),
+            Ok(Some(ready_detail.clone())),
+        ));
+        assert!(!state.is_selected_target_busy());
+        assert!(state.detail_controls().can_read);
+        assert!(state.detail_controls().can_accept);
+
+        // Switching to sibling Profile 2 and selecting Todo #102 (same busy target) disables all controls.
+        assert!(state.select_workspace(p2.id).is_some());
+        let (_, _, req_p2) = state.select_todo(1).unwrap();
+        assert!(state.apply_detail_loaded(
+            req_p2,
+            workspace_account_key(&p2),
+            p2.id,
+            todo_mentioned.id,
+            todo_target_key(&todo_mentioned),
+            Ok(Some(ready_detail)),
+        ));
+        assert!(state.is_selected_target_busy());
+        assert_eq!(state.detail_controls(), disabled);
+
+        // Accept finishes on (acct, (42, Issue, 10)): Busy clears on both siblings and Profile 2's
+        // Todo #102 refreshes to Delivery::Done instead of showing a stale editable draft.
+        let finish = state.finish_target_action(
+            workspace_account_key(&p1),
+            todo_target_key(&todo_assigned),
+            Ok(()),
+            Ok(Some(done_detail)),
+        );
+        assert!(finish.is_selected_account);
+        assert!(finish.matches_selected_target);
+        assert!(!state.is_workspace_busy(p1.id));
+        assert!(!state.is_workspace_busy(p2.id));
+        assert!(!state.is_selected_target_busy());
+        let detail = state.current_detail.as_ref().unwrap();
+        assert_eq!(detail.status, "Comment sent.");
+        assert!(!detail.draft_editable());
+        let after_done = state.detail_controls();
+        assert!(after_done.can_read);
+        assert!(after_done.can_export);
+        assert!(!after_done.draft_inputs_enabled);
+        assert!(!after_done.can_accept);
+
+        // Manual Draft action started on Todo #102 while user switches to Todo #101 also refreshes
+        // the shared target and re-enables draft editing & Accept.
+        assert!(state.begin_target_action(&p2, &todo_mentioned, "Drafting...".into()));
+        let (_, _, _) = state.select_todo(0).unwrap();
+        let draft_finish = state.finish_target_action(
+            workspace_account_key(&p2),
+            todo_target_key(&todo_mentioned),
+            Ok(()),
+            Ok(Some(updated_draft_detail)),
+        );
+        assert!(draft_finish.matches_selected_target);
+        assert!(!state.detail_loading);
+        assert_eq!(
+            state
+                .current_detail
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .comment,
+            "Updated draft"
+        );
+        assert!(state.detail_controls().draft_inputs_enabled);
+        assert!(state.detail_controls().can_accept);
+
+        assert!(state.begin_target_action(&p2, &todo_mentioned, "Sending...".into()));
+        assert!(
+            state
+                .finish_target_action(
+                    workspace_account_key(&p2),
+                    todo_target_key(&todo_mentioned),
+                    Ok(()),
+                    Err("Could not reload saved delivery state".into()),
+                )
+                .matches_selected_target
+        );
+        assert!(state.current_detail.is_none());
+        assert!(state.detail_controls().can_read);
+        assert!(!state.detail_controls().can_accept);
+    }
+
+    #[test]
+    fn stale_detail_loads_cannot_overwrite_newer_detail_or_action_results() {
+        let base = "https://gitlab.example";
+        let p1 = sample_workspace(1, base, 7, 0);
+        let p2 = sample_workspace(2, base, 7, 42);
+        let other = sample_workspace(3, base, 8, 0);
+
+        let todo_a1 = sample_todo(101, 42, ResourceKind::Issue, 10, "assigned");
+        let todo_a2 = sample_todo(102, 42, ResourceKind::Issue, 10, "mentioned");
+        let todo_b = sample_todo(103, 42, ResourceKind::Issue, 11, "assigned");
+
+        let stale_ready = sample_detail(
+            42,
+            10,
+            "Stale summary",
+            "",
+            Some("Old draft"),
+            serde_json::json!("Ready"),
+        );
+        let newer_ready = sample_detail(
+            42,
+            10,
+            "Newer summary",
+            "",
+            Some("Fresh draft"),
+            serde_json::json!("Ready"),
+        );
+        let done_detail = sample_detail(
+            42,
+            10,
+            "Post-accept summary",
+            "Comment sent.",
+            Some("Fresh draft"),
+            serde_json::json!("Done"),
+        );
+
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![p1.clone(), p2.clone(), other.clone()]);
+        state.apply_inbox_loaded(
+            workspace_account_key(&p1),
+            Ok(vec![todo_a1.clone(), todo_a2.clone(), todo_b.clone()]),
+        );
+
+        // 1. Rapid A -> B -> A selection: slow first load cannot overwrite newer load for A.
+        let (_, _, req_first) = state.select_todo(0).unwrap();
+        let (_, _, _req_b) = state.select_todo(2).unwrap();
+        let (_, _, req_latest) = state.select_todo(0).unwrap();
+
+        assert!(state.apply_detail_loaded(
+            req_latest,
+            workspace_account_key(&p1),
+            p1.id,
+            todo_a1.id,
+            todo_target_key(&todo_a1),
+            Ok(Some(newer_ready)),
+        ));
+        assert!(!state.apply_detail_loaded(
+            req_first,
+            workspace_account_key(&p1),
+            p1.id,
+            todo_a1.id,
+            todo_target_key(&todo_a1),
+            Ok(Some(stale_ready.clone())),
+        ));
+        assert_eq!(
+            state.current_detail.as_ref().unwrap().summary,
+            "Newer summary"
+        );
+
+        // 2. Accept finishes on target before a sibling profile's in-flight DetailLoaded returns:
+        //    the stale pre-Accept DetailLoaded cannot overwrite the post-Accept Done detail.
+        assert!(state.begin_target_action(&p1, &todo_a1, "Sending...".into()));
+        assert!(state.select_workspace(p2.id).is_some());
+        let (_, _, req_sibling_stale) = state.select_todo(1).unwrap();
+        assert!(state.detail_loading);
+
+        let finish = state.finish_target_action(
+            workspace_account_key(&p1),
+            todo_target_key(&todo_a1),
+            Ok(()),
+            Ok(Some(done_detail)),
+        );
+        assert!(finish.matches_selected_target);
+        assert!(!state.detail_loading);
+        assert_eq!(
+            state.current_detail.as_ref().unwrap().status,
+            "Comment sent."
+        );
+
+        assert!(!state.apply_detail_loaded(
+            req_sibling_stale,
+            workspace_account_key(&p2),
+            p2.id,
+            todo_a2.id,
+            todo_target_key(&todo_a2),
+            Ok(Some(stale_ready.clone())),
+        ));
+        assert_eq!(
+            state.current_detail.as_ref().unwrap().status,
+            "Comment sent."
+        );
+        assert!(!state.current_detail.as_ref().unwrap().draft_editable());
+
+        // 3. PollFinished detail refresh bumps request_id so older in-flight detail loads are ignored.
+        let (_, _, req_before_poll) = state.select_todo(1).unwrap();
+        let mut updated_targets = HashSet::new();
+        updated_targets.insert(todo_target_key(&todo_a2));
+        let poll_outcome = state.apply_poll_finished(
+            workspace_account_key(&p1),
+            None,
+            None,
+            None,
+            &[],
+            &updated_targets,
+            Instant::now(),
+        );
+        let (refresh_ws, refresh_todo, req_from_poll) = poll_outcome.detail_to_refresh.unwrap();
+        assert_eq!(refresh_ws.id, p2.id);
+        assert_eq!(refresh_todo.id, todo_a2.id);
+        assert_ne!(req_from_poll, req_before_poll);
+
+        let auto_detail =
+            sample_detail(42, 10, "Auto summary", "", None, serde_json::json!("Ready"));
+        assert!(state.apply_detail_loaded(
+            req_from_poll,
+            workspace_account_key(&refresh_ws),
+            refresh_ws.id,
+            refresh_todo.id,
+            todo_target_key(&refresh_todo),
+            Ok(Some(auto_detail)),
+        ));
+        assert!(!state.apply_detail_loaded(
+            req_before_poll,
+            workspace_account_key(&p2),
+            p2.id,
+            todo_a2.id,
+            todo_target_key(&todo_a2),
+            Ok(Some(stale_ready)),
+        ));
+        assert_eq!(
+            state.current_detail.as_ref().unwrap().summary,
+            "Auto summary"
+        );
+
+        // 4. Stale DetailLoaded error after switching accounts does not pollute account errors.
+        let (_, _, req_err) = state.select_todo(1).unwrap();
+        assert!(state.select_workspace(other.id).is_some());
+        assert!(!state.apply_detail_loaded(
+            req_err,
+            workspace_account_key(&p2),
+            p2.id,
+            todo_a2.id,
+            todo_target_key(&todo_a2),
+            Err("stale db error".into()),
+        ));
+        assert_eq!(state.account_error(&p2), None);
+        assert_eq!(state.account_error(&other), None);
+    }
+
+    #[test]
+    fn initial_inbox_loaded_shares_counts_and_items_with_sibling_profiles() {
+        let base = "https://gitlab.example";
+        let p1 = sample_workspace(1, base, 7, 0);
+        let p2 = sample_workspace(2, base, 7, 42);
+        let other_acct = sample_workspace(3, base, 8, 0);
+        let other_base = sample_workspace(4, "https://gitlab.other", 7, 0);
+
+        let todos = vec![
+            sample_todo(101, 42, ResourceKind::Issue, 10, "assigned"),
+            sample_todo(102, 99, ResourceKind::MergeRequest, 5, "mentioned"),
+        ];
+
+        let mut state = AppState::default();
+        let selected = state.apply_workspaces_loaded(vec![
+            p1.clone(),
+            p2.clone(),
+            other_acct.clone(),
+            other_base.clone(),
+        ]);
+        assert_eq!(selected.unwrap().id, p1.id);
+
+        assert!(state.apply_inbox_loaded(workspace_account_key(&p1), Ok(todos.clone())));
+        assert_eq!(state.inbox_count_for(&p1), Some(2));
+        assert_eq!(state.inbox_count_for(&p2), Some(2));
+        assert_eq!(state.inbox_count_for(&other_acct), None);
+        assert_eq!(state.inbox_count_for(&other_base), None);
+
+        // Switching to the sibling profile immediately has the shared inbox ready for selection.
+        assert!(state.select_workspace(p2.id).is_some());
+        assert_eq!(state.inbox_for(&p2), Some(&todos));
+        let (ws, todo, _) = state.select_todo(1).unwrap();
+        assert_eq!(ws.id, p2.id);
+        assert_eq!(todo.id, 102);
     }
 
     #[test]

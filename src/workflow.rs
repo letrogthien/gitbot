@@ -1,6 +1,6 @@
 use crate::{
     analysis,
-    gitlab::{CommentRejected, GitLab, Issue, ResourceKind, Todo},
+    gitlab::{CommentRejected, GitLab, Issue, ResourceKind, Todo, canonical_instance},
     store::{Delivery, Detail, Draft, Store, Workspace},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -9,7 +9,6 @@ use regex::Regex;
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
-    hash::{DefaultHasher, Hash, Hasher},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -75,7 +74,7 @@ impl App {
     }
 
     pub fn save(&self, mut workspace: Workspace, token: Option<String>) -> Result<Workspace> {
-        workspace.base = workspace.base.trim().trim_end_matches('/').into();
+        workspace.base = canonical_instance(&workspace.base)?;
         workspace.name = workspace.name.trim().into();
         ensure!(
             workspace.project <= i64::MAX as u64 && !workspace.name.is_empty(),
@@ -175,9 +174,11 @@ impl App {
 
     fn account_namespace(&self, workspace: &Workspace) -> Result<String> {
         let (base, _, account) = self.store.identity(workspace.id)?;
-        let mut hash = DefaultHasher::new();
-        base.hash(&mut hash);
-        Ok(format!("account-{:016x}-{account}", hash.finish()))
+        // FNV-1a keeps cache/lock/export names stable across Rust upgrades.
+        let hash = base.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        Ok(format!("account-{hash:016x}-{account}"))
     }
 
     fn lock_job(&self, key: &str) -> Result<File> {
@@ -249,12 +250,12 @@ impl App {
             return self.finish(workspace, target, &mut detail);
         }
 
-        let git = self.client(workspace)?;
+        let git = self.client(settings)?;
         let issue = git.target(target.kind, target.project, target.iid)?;
         verify_target(&issue, target)?;
         let notes = git.target_notes(target.kind, target.project, target.iid)?;
         let mut detail = self
-            .target_detail(workspace, target)?
+            .target_detail(settings, target)?
             .unwrap_or_else(|| Detail {
                 issue: issue.clone(),
                 notes: Vec::new(),
@@ -270,7 +271,7 @@ impl App {
         if detail.delivery == Delivery::Ready {
             detail.status.clear();
         }
-        self.record(workspace, target, &detail)?;
+        self.record(settings, target, &detail)?;
 
         if summary || source_profile.is_some() || draft {
             let input = issue_context(&detail);
@@ -343,11 +344,11 @@ impl App {
     ) -> Result<Draft> {
         let project_labels = git.labels(project)?;
         let users = known_users(detail);
-        let input = serde_json::json!({"issue": context, "mentionable_users": users,
+        let input = serde_json::json!({"discussion": context, "mentionable_users": users,
             "project_labels": project_labels, "current_labels": detail.issue.labels});
         let text = generate(
             workspace,
-            "Write a concise GitLab reply in the issue's language. Mention the relevant known person when useful. Return only JSON {\"comment\":\"...\",\"add\":[],\"remove\":[]}. Only mention provided usernames, only suggest existing project labels, never include GitLab quick actions, and do not state unverified conclusions as facts.",
+            "Write a concise GitLab reply in the discussion's language. Mention the relevant known person when useful. Return only JSON {\"comment\":\"...\",\"add\":[],\"remove\":[]}. Only mention provided usernames, only suggest existing project labels, never include GitLab quick actions, and do not state unverified conclusions as facts.",
             &input.to_string(),
         )?;
         #[derive(serde::Deserialize)]
@@ -546,7 +547,7 @@ fn verify_target(issue: &Issue, target: Target) -> Result<()> {
         issue.project_id == Some(target.project)
             && issue.iid == target.iid
             && issue.moved_to_id.is_none(),
-        "GitLab returned a moved issue or an issue outside the expected project"
+        "GitLab returned a moved issue or a target outside the expected project or IID"
     );
     Ok(())
 }
@@ -1034,6 +1035,22 @@ mod tests {
                 .to_string()
                 .contains("project 9")
         );
+    }
+
+    #[test]
+    fn saving_an_existing_profile_accepts_an_equivalent_instance_url() {
+        let (_root, app, profile, _) = setup();
+        let updated = app
+            .save(
+                Workspace {
+                    base: " HTTPS://GITLAB.COM:443/api/v4/ ".into(),
+                    ..profile.clone()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.id, profile.id);
+        assert_eq!(updated.base, profile.base);
     }
 
     #[test]

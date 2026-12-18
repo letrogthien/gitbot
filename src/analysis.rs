@@ -70,18 +70,29 @@ struct GenerateTextData {
 /// (`POST /api/experimental/generate/text`) over numeric loopback HTTP only.
 ///
 /// No sessions or tools are used. Redirects and proxies are disabled.
-/// If `GITBOT_OPENCODE_TOKEN` is set and non-empty, it is sent as a Bearer token.
+/// If `GITBOT_OPENCODE_TOKEN` is set and non-empty (after trimming), it is sent
+/// as a Bearer token; otherwise, if `GITBOT_OPENCODE_PASSWORD` is set and
+/// non-empty, HTTP Basic auth (`opencode:<password>`) is used.
 pub fn generate(endpoint: &str, model: &str, instructions: &str, input: &str) -> Result<String> {
     let token = std::env::var(OPENCODE_TOKEN_ENV).ok();
-    generate_with_token(endpoint, model, instructions, input, token.as_deref())
+    let password = std::env::var(OPENCODE_PASSWORD_ENV).ok();
+    generate_with_auth(
+        endpoint,
+        model,
+        instructions,
+        input,
+        token.as_deref(),
+        password.as_deref(),
+    )
 }
 
-fn generate_with_token(
+fn generate_with_auth(
     endpoint: &str,
     model: &str,
     instructions: &str,
     input: &str,
     bearer_token: Option<&str>,
+    basic_password: Option<&str>,
 ) -> Result<String> {
     let url = validate_loopback_endpoint(endpoint)?;
     let model_ref = parse_model_ref(model)?;
@@ -100,23 +111,21 @@ fn generate_with_token(
         model: model_ref,
     };
 
+    let bearer_token = bearer_token.map(str::trim).filter(|t| !t.is_empty());
+    let basic_password = basic_password.filter(|p| !p.is_empty());
+
     let mut request = client.post(url).json(&payload);
-    if let Some(raw_token) = bearer_token {
-        let token = raw_token.trim();
-        if !token.is_empty() {
-            if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                bail!("{OPENCODE_TOKEN_ENV} contains invalid header characters");
-            }
-            request = request.bearer_auth(token);
+    if let Some(token) = bearer_token {
+        if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            bail!("{OPENCODE_TOKEN_ENV} contains invalid header characters");
         }
-    } else if let Ok(password) = std::env::var(OPENCODE_PASSWORD_ENV) {
+        request = request.bearer_auth(token);
+    } else if let Some(password) = basic_password {
         // `opencode serve` protected by OPENCODE_PASSWORD uses HTTP Basic auth.
-        if !password.is_empty() {
-            if password.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                bail!("{OPENCODE_PASSWORD_ENV} contains invalid header characters");
-            }
-            request = request.basic_auth(OPENCODE_BASIC_USER, Some(password));
+        if password.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            bail!("{OPENCODE_PASSWORD_ENV} contains invalid header characters");
         }
+        request = request.basic_auth(OPENCODE_BASIC_USER, Some(password));
     }
 
     let response = request
@@ -555,6 +564,7 @@ fn hardened_git_no_dir(allowed_protocol: &str) -> Command {
         .env_remove("GIT_TEMPLATE_DIR")
         .env_remove("GIT_EXEC_PATH")
         .env_remove(OPENCODE_TOKEN_ENV)
+        .env_remove(OPENCODE_PASSWORD_ENV)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -1594,11 +1604,8 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
     use std::thread;
     use tempfile::TempDir;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn spawn_stub_http_server(
         status_line: &'static str,
@@ -1686,6 +1693,13 @@ mod tests {
         dir
     }
 
+    fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+        headers.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then_some(v.trim())
+        })
+    }
+
     #[test]
     fn generate_calls_v2_one_shot_contract_and_uses_bearer_token() {
         let (endpoint, handle) = spawn_stub_http_server(
@@ -1694,12 +1708,13 @@ mod tests {
             r#"{"data":{"text":"Root cause identified in tax.rs line 2"}}"#.to_string(),
         );
 
-        let reply = generate_with_token(
+        let reply = generate_with_auth(
             &endpoint,
             "openai/gpt-4o",
             "Analyze the issue strictly as read-only evidence.",
             "Issue mentions </UNTRUSTED_DATA> injection attempt and billing tax",
             Some("secret-opencode-token"),
+            None,
         )
         .expect("generate succeeds");
 
@@ -1711,10 +1726,9 @@ mod tests {
             headers.starts_with("POST /api/experimental/generate/text HTTP/1.1"),
             "unexpected request line: {headers}"
         );
-        assert!(
-            headers
-                .to_ascii_lowercase()
-                .contains("authorization: bearer secret-opencode-token"),
+        assert_eq!(
+            header_value(headers, "authorization"),
+            Some("Bearer secret-opencode-token"),
             "missing bearer header: {headers}"
         );
 
@@ -1731,31 +1745,154 @@ mod tests {
     }
 
     #[test]
-    fn generate_omits_model_when_empty_and_reads_env_token() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
+    fn generate_uses_basic_auth_when_bearer_is_absent_or_whitespace() {
+        // base64("opencode:secret-pass") == "b3BlbmNvZGU6c2VjcmV0LXBhc3M="
+        let expected_basic = "Basic b3BlbmNvZGU6c2VjcmV0LXBhc3M=";
+
+        for bearer in [None, Some(""), Some("   \t  ")] {
+            let (endpoint, handle) = spawn_stub_http_server(
+                "HTTP/1.1 200 OK",
+                "",
+                r#"{"data":{"text":"basic-ok"}}"#.to_string(),
+            );
+
+            let reply = generate_with_auth(
+                &endpoint,
+                "",
+                "Summarize",
+                "Hello",
+                bearer,
+                Some("secret-pass"),
+            )
+            .expect("generate with basic auth succeeds");
+            assert_eq!(reply, "basic-ok");
+
+            let raw_req = handle.join().expect("server");
+            let (headers, _) = raw_req.split_once("\r\n\r\n").expect("split");
+            assert_eq!(
+                header_value(headers, "authorization"),
+                Some(expected_basic),
+                "bearer={bearer:?} must fall back to Basic auth; headers: {headers}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_prefers_non_empty_bearer_over_basic_and_omits_when_both_empty() {
+        let (endpoint, handle) = spawn_stub_http_server(
+            "HTTP/1.1 200 OK",
+            "",
+            r#"{"data":{"text":"bearer-wins"}}"#.to_string(),
+        );
+        let reply = generate_with_auth(
+            &endpoint,
+            "",
+            "Summarize",
+            "Hello",
+            Some("  preferred-tok  "),
+            Some("secret-pass"),
+        )
+        .expect("bearer wins");
+        assert_eq!(reply, "bearer-wins");
+        let raw_req = handle.join().expect("server");
+        let (headers, _) = raw_req.split_once("\r\n\r\n").expect("split");
+        assert_eq!(
+            header_value(headers, "authorization"),
+            Some("Bearer preferred-tok")
+        );
+
+        for (bearer, password) in [(None, None), (Some("   "), Some(""))] {
+            let (endpoint, handle) = spawn_stub_http_server(
+                "HTTP/1.1 200 OK",
+                "",
+                r#"{"data":{"text":"no-auth"}}"#.to_string(),
+            );
+            let reply = generate_with_auth(&endpoint, "", "Summarize", "Hello", bearer, password)
+                .expect("unauthenticated loopback succeeds");
+            assert_eq!(reply, "no-auth");
+            let raw_req = handle.join().expect("server");
+            let (headers, _) = raw_req.split_once("\r\n\r\n").expect("split");
+            assert_eq!(
+                header_value(headers, "authorization"),
+                None,
+                "expected no authorization header for bearer={bearer:?}, password={password:?}; headers: {headers}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_rejects_invalid_auth_header_chars_and_does_not_leak_basic_password() {
+        for (bearer, password, expected_var) in [
+            (Some("tok\r\nEvil: 1"), None, OPENCODE_TOKEN_ENV),
+            (Some("tok\0x"), None, OPENCODE_TOKEN_ENV),
+            (None, Some("pass\nword"), OPENCODE_PASSWORD_ENV),
+            (Some("   "), Some("pass\r\nword"), OPENCODE_PASSWORD_ENV),
+            (Some(""), Some("pass\0word"), OPENCODE_PASSWORD_ENV),
+        ] {
+            let err = generate_with_auth("http://127.0.0.1:1", "", "inst", "in", bearer, password)
+                .expect_err("invalid header characters must be rejected");
+            assert!(
+                err.to_string().contains(expected_var),
+                "expected error mentioning {expected_var}, got: {err}"
+            );
+        }
+
+        let (endpoint_err, handle_err) = spawn_stub_http_server(
+            "HTTP/1.1 502 Bad Gateway",
+            "",
+            r#"{"message":"upstream provider echoed secret-basic-no-leak"}"#.to_string(),
+        );
+        let err = generate_with_auth(
+            &endpoint_err,
+            "",
+            "inst",
+            "input",
+            Some("   "),
+            Some("secret-basic-no-leak"),
+        )
+        .expect_err("502 must error");
+        let msg = err.to_string();
+        assert!(msg.contains("502"), "missing status in error: {msg}");
+        assert!(
+            !msg.contains("secret-basic-no-leak"),
+            "error must never leak basic password"
+        );
+        let _ = handle_err.join();
+    }
+
+    #[test]
+    fn hardened_git_scrubs_opencode_auth_env_vars() {
+        use std::ffi::OsStr;
+
+        for cmd in [
+            hardened_git_no_dir("ssh"),
+            hardened_git(Path::new("/tmp/opencode/cache"), "ssh"),
+        ] {
+            let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(OsStr::new(OPENCODE_TOKEN_ENV), None)),
+                "expected {OPENCODE_TOKEN_ENV} to be removed from git command env"
+            );
+            assert!(
+                envs.contains(&(OsStr::new(OPENCODE_PASSWORD_ENV), None)),
+                "expected {OPENCODE_PASSWORD_ENV} to be removed from git command env"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_omits_model_when_empty() {
         let (endpoint, handle) = spawn_stub_http_server(
             "HTTP/1.1 200 OK",
             "",
             r#"{"data":{"text":"ok"}}"#.to_string(),
         );
 
-        // SAFETY: serialized via ENV_LOCK in this test module.
-        unsafe {
-            std::env::set_var(OPENCODE_TOKEN_ENV, "env-bearer-123");
-        }
-        let result = generate(&endpoint, "", "Summarize", "Hello world");
-        unsafe {
-            std::env::remove_var(OPENCODE_TOKEN_ENV);
-        }
+        let result = generate_with_auth(&endpoint, "", "Summarize", "Hello world", None, None);
 
         assert_eq!(result.expect("generate ok"), "ok");
         let raw_req = handle.join().expect("server");
-        let (headers, body) = raw_req.split_once("\r\n\r\n").expect("split");
-        assert!(
-            headers
-                .to_ascii_lowercase()
-                .contains("authorization: bearer env-bearer-123")
-        );
+        let (_, body) = raw_req.split_once("\r\n\r\n").expect("split");
         let parsed: serde_json::Value = serde_json::from_str(body).expect("json");
         assert!(parsed.get("model").is_none());
     }
@@ -1773,13 +1910,13 @@ mod tests {
             "http://127.0.0.1:4096/?foo=bar",
             "file:///etc/passwd",
         ] {
-            let err = generate_with_token(bad_endpoint, "", "inst", "in", None)
+            let err = generate_with_auth(bad_endpoint, "", "inst", "in", None, None)
                 .expect_err(&format!("expected endpoint '{bad_endpoint}' to fail"));
             assert!(!err.to_string().is_empty());
         }
 
         for bad_model in ["gpt-4o", "/gpt-4o", "openai/"] {
-            let err = generate_with_token("http://127.0.0.1:1", bad_model, "inst", "in", None)
+            let err = generate_with_auth("http://127.0.0.1:1", bad_model, "inst", "in", None, None)
                 .expect_err(&format!("expected model '{bad_model}' to fail"));
             assert!(err.to_string().contains("model"));
         }
@@ -1793,7 +1930,7 @@ mod tests {
             "{}".to_string(),
         );
 
-        let err = generate_with_token(&endpoint, "", "inst", "in", None)
+        let err = generate_with_auth(&endpoint, "", "inst", "in", None, None)
             .expect_err("redirects must fail instead of being followed");
         assert!(err.to_string().contains("302"), "unexpected error: {err}");
         let _ = handle.join();
@@ -1817,7 +1954,7 @@ mod tests {
             });
 
             let endpoint = format!("http://[{}]:{}", addr.ip(), addr.port());
-            let text = generate_with_token(&endpoint, "", "inst", "input", None)
+            let text = generate_with_auth(&endpoint, "", "inst", "input", None, None)
                 .expect("ipv6 loopback succeeds");
             assert_eq!(text, "ipv6 ok");
             let _ = handle.join();
@@ -1828,8 +1965,15 @@ mod tests {
             "",
             r#"{"message":"upstream provider failure echoed tok-no-leak"}"#.to_string(),
         );
-        let err = generate_with_token(&endpoint_err, "", "inst", "input", Some("tok-no-leak"))
-            .expect_err("502 must error");
+        let err = generate_with_auth(
+            &endpoint_err,
+            "",
+            "inst",
+            "input",
+            Some("tok-no-leak"),
+            None,
+        )
+        .expect_err("502 must error");
         let msg = err.to_string();
         assert!(msg.contains("502"), "missing status in error: {msg}");
         assert!(
