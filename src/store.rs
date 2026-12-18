@@ -137,6 +137,9 @@ impl Store {
                 base TEXT NOT NULL, account INTEGER NOT NULL, project INTEGER NOT NULL,
                 kind TEXT NOT NULL, iid INTEGER NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(base,account,project,kind,iid)
+            );
+            CREATE TABLE IF NOT EXISTS app_setting (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
             );",
         )?;
         if version < 2 {
@@ -189,6 +192,33 @@ impl Store {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn ui_selected_model(&self) -> Result<String> {
+        Ok(self
+            .open()?
+            .query_row(
+                "SELECT value FROM app_setting WHERE key='ui_selected_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_ui_selected_model(&self, model: &str) -> Result<()> {
+        let model = model.trim();
+        let db = self.open()?;
+        if model.is_empty() {
+            db.execute("DELETE FROM app_setting WHERE key='ui_selected_model'", [])?;
+        } else {
+            db.execute(
+                "INSERT INTO app_setting(key,value) VALUES ('ui_selected_model',?)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [model],
+            )?;
+        }
         Ok(())
     }
 
@@ -1576,5 +1606,30 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn ui_selected_model_persists_across_reopen_and_clears_on_empty() {
+        let (_dir, store) = make_store();
+        store.init().unwrap();
+        assert_eq!(store.ui_selected_model().unwrap(), "");
+
+        store.set_ui_selected_model("  openai/gpt-5  ").unwrap();
+        assert_eq!(store.ui_selected_model().unwrap(), "openai/gpt-5");
+
+        let reopened = Store(store.0.clone());
+        reopened.init().unwrap();
+        assert_eq!(reopened.ui_selected_model().unwrap(), "openai/gpt-5");
+
+        reopened
+            .set_ui_selected_model("anthropic/claude-sonnet-4")
+            .unwrap();
+        assert_eq!(
+            reopened.ui_selected_model().unwrap(),
+            "anthropic/claude-sonnet-4"
+        );
+
+        reopened.set_ui_selected_model("   ").unwrap();
+        assert_eq!(reopened.ui_selected_model().unwrap(), "");
     }
 }

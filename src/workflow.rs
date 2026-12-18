@@ -80,6 +80,14 @@ impl App {
         self.store.workspaces()
     }
 
+    pub fn ui_selected_model(&self) -> Result<String> {
+        self.store.ui_selected_model()
+    }
+
+    pub fn set_ui_selected_model(&self, model: &str) -> Result<()> {
+        self.store.set_ui_selected_model(model)
+    }
+
     pub fn save(&self, mut workspace: Workspace, token: Option<String>) -> Result<Workspace> {
         workspace.base = canonical_instance(&workspace.base)?;
         workspace.name = workspace.name.trim().into();

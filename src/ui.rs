@@ -88,6 +88,7 @@ type AccountTargetKey = (AccountKey, TargetKey);
 enum UiEvent {
     WorkspacesLoaded {
         result: Result<Vec<Workspace>, String>,
+        selected_model: String,
         initial_sync: bool,
     },
     InboxLoaded {
@@ -352,7 +353,6 @@ impl AppState {
         self.bump_model_request_id();
         self.model_catalog_status = ModelCatalogStatus::Idle;
         self.available_models.clear();
-        self.selected_model.clear();
     }
 
     fn begin_models_load(&mut self) -> Option<(Workspace, u64)> {
@@ -395,7 +395,6 @@ impl AppState {
             }
             Err(err) => {
                 self.available_models.clear();
-                self.selected_model.clear();
                 self.model_catalog_status = ModelCatalogStatus::Error(err);
             }
         }
@@ -494,13 +493,6 @@ impl AppState {
     fn select_todo(&mut self, idx: usize) -> Option<(Workspace, Todo, u64)> {
         let ws = self.selected_workspace_cloned()?;
         let todo = self.inbox_for(&ws)?.get(idx)?.clone();
-        if !self
-            .selected_todo
-            .as_ref()
-            .is_some_and(|(id, prior)| *id == ws.id && prior.id == todo.id)
-        {
-            self.selected_model.clear();
-        }
         self.selected_todo = Some((ws.id, todo.clone()));
         self.current_detail = None;
         self.detail_loading = true;
@@ -864,6 +856,7 @@ struct UiContext {
     gtk_app: gtk::Application,
     window: gtk::ApplicationWindow,
     tx: mpsc::Sender<UiEvent>,
+    model_save_tx: mpsc::Sender<String>,
     widgets: Widgets,
     state: RefCell<AppState>,
     suppress_selection: Cell<bool>,
@@ -1300,12 +1293,25 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     }
 
     let (tx, rx) = mpsc::channel::<UiEvent>();
+    let (model_save_tx, model_save_rx) = mpsc::channel::<String>();
+    {
+        let app = app.clone();
+        thread::spawn(move || {
+            while let Ok(mut model) = model_save_rx.recv() {
+                while let Ok(newer) = model_save_rx.try_recv() {
+                    model = newer;
+                }
+                let _ = app.set_ui_selected_model(&model);
+            }
+        });
+    }
 
     let ctx = Rc::new(UiContext {
         app,
         gtk_app: gtk_app.clone(),
         window: window.clone(),
         tx,
+        model_save_tx,
         widgets: Widgets {
             settings_button: settings_button.clone(),
             sync_button: sync_button.clone(),
@@ -1461,7 +1467,17 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
             if selected == gtk::INVALID_LIST_POSITION {
                 return;
             }
-            ctx.state.borrow_mut().select_model_by_index(selected);
+            let changed = {
+                let mut state = ctx.state.borrow_mut();
+                if state.select_model_by_index(selected) {
+                    Some(state.selected_model.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(model) = changed {
+                let _ = ctx.model_save_tx.send(model);
+            }
         });
     }
     {
@@ -1537,8 +1553,14 @@ impl UiContext {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = app.workspaces().map_err(|err| format!("{err:#}"));
+            let selected_model = if initial_sync {
+                app.ui_selected_model().unwrap_or_default()
+            } else {
+                String::new()
+            };
             let _ = tx.send(UiEvent::WorkspacesLoaded {
                 result,
+                selected_model,
                 initial_sync,
             });
         });
@@ -2032,10 +2054,20 @@ impl UiContext {
         match event {
             UiEvent::WorkspacesLoaded {
                 result,
+                selected_model,
                 initial_sync,
             } => match result {
                 Ok(workspaces) => {
-                    let selected_ws = self.state.borrow_mut().apply_workspaces_loaded(workspaces);
+                    let selected_ws = {
+                        let mut state = self.state.borrow_mut();
+                        if initial_sync
+                            && state.selected_model.is_empty()
+                            && !selected_model.is_empty()
+                        {
+                            state.selected_model = selected_model;
+                        }
+                        state.apply_workspaces_loaded(workspaces)
+                    };
                     self.render_sidebar();
                     self.render_workspace_header_and_error();
                     self.render_inbox();
@@ -2098,10 +2130,20 @@ impl UiContext {
                 workspace_id,
                 result,
             } => {
-                let applied =
-                    self.state
-                        .borrow_mut()
-                        .apply_models_loaded(request_id, workspace_id, result);
+                let (applied, invalidated_model) = {
+                    let mut state = self.state.borrow_mut();
+                    let was_selected = state.selected_model.clone();
+                    let is_ok = result.is_ok();
+                    let applied = state.apply_models_loaded(request_id, workspace_id, result);
+                    let cleared = applied
+                        && is_ok
+                        && !was_selected.is_empty()
+                        && state.selected_model.is_empty();
+                    (applied, cleared)
+                };
+                if invalidated_model {
+                    let _ = self.model_save_tx.send(String::new());
+                }
                 if applied {
                     self.render_model_picker();
                 }
@@ -4550,9 +4592,107 @@ mod tests {
         assert!(!state.can_select_model());
         assert!(state.plan_manual_action(Action::Summary).is_none());
 
-        state.select_todo(1).unwrap();
-        assert_eq!(state.selected_model_index(), 0);
+        // Switching to another inbox item preserves the selected model.
+        let (_, _, other_detail_req) = state.select_todo(1).unwrap();
+        assert_eq!(state.selected_model_index(), 2);
+        assert_eq!(state.snapshot_selected_model(), "openai/gpt-5");
         assert_eq!(draft_plan.selected_model.as_deref(), Some("openai/gpt-5"));
+
+        assert!(state.apply_detail_loaded(
+            other_detail_req,
+            workspace_account_key(&ws),
+            ws.id,
+            102,
+            (42, ResourceKind::Issue, 10),
+            Ok(Some(sample_detail(
+                42,
+                10,
+                "",
+                "",
+                None,
+                serde_json::json!("Ready")
+            ))),
+        ));
+        let next_item_plan = state.plan_manual_action(Action::Summary).unwrap();
+        assert_eq!(
+            next_item_plan.selected_model.as_deref(),
+            Some("openai/gpt-5")
+        );
+    }
+
+    #[test]
+    fn selected_model_persists_across_items_profiles_and_transient_errors() {
+        let base = "https://gitlab.example";
+        let ws1 = sample_workspace(1, base, 7, 0);
+        let ws2 = sample_workspace(2, base, 8, 0);
+        let t1 = sample_todo(101, 42, ResourceKind::Issue, 10, "assigned");
+        let t2 = sample_todo(102, 42, ResourceKind::Issue, 11, "mentioned");
+
+        let mut state = AppState {
+            selected_model: "openai/gpt-5".into(),
+            ..AppState::default()
+        };
+        state.apply_workspaces_loaded(vec![ws1.clone(), ws2.clone()]);
+        state.apply_inbox_loaded(
+            workspace_account_key(&ws1),
+            Ok(vec![t1.clone(), t2.clone()]),
+        );
+        state.apply_inbox_loaded(workspace_account_key(&ws2), Ok(vec![t1.clone()]));
+
+        // Startup pre-loaded selected_model is restored once catalog loads.
+        state.select_todo(0).unwrap();
+        let (_, req1) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(
+            req1,
+            ws1.id,
+            Ok(vec![
+                "anthropic/claude-sonnet-4".into(),
+                "openai/gpt-5".into(),
+            ]),
+        ));
+        assert_eq!(state.selected_model_index(), 2);
+        assert_eq!(state.snapshot_selected_model(), "openai/gpt-5");
+
+        // Switching to another inbox item and experiencing a transient OpenCode error keeps the
+        // remembered selection so a retry restores it.
+        state.select_todo(1).unwrap();
+        assert_eq!(state.selected_model_index(), 2);
+        let (_, req2) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(req2, ws1.id, Err("temporarily down".into())));
+        assert_eq!(state.selected_model, "openai/gpt-5");
+        assert_eq!(state.selected_model_index(), 0);
+        assert_eq!(state.snapshot_selected_model(), "");
+
+        let (_, req3) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(
+            req3,
+            ws1.id,
+            Ok(vec![
+                "anthropic/claude-sonnet-4".into(),
+                "openai/gpt-5".into(),
+            ]),
+        ));
+        assert_eq!(state.selected_model_index(), 2);
+        assert_eq!(state.snapshot_selected_model(), "openai/gpt-5");
+
+        // Switching profiles resets the catalog, keeps selected_model, and restores it on load.
+        assert!(state.select_workspace(ws2.id).is_some());
+        assert_eq!(state.selected_model, "openai/gpt-5");
+        state.select_todo(0).unwrap();
+        let (_, req4) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(req4, ws2.id, Ok(vec!["openai/gpt-5".into()])));
+        assert_eq!(state.selected_model_index(), 1);
+        assert_eq!(state.snapshot_selected_model(), "openai/gpt-5");
+
+        // If a successful catalog load no longer contains the model, it clears back to default.
+        let (_, req5) = state.begin_models_load().unwrap();
+        assert!(state.apply_models_loaded(
+            req5,
+            ws2.id,
+            Ok(vec!["anthropic/claude-sonnet-4".into()]),
+        ));
+        assert_eq!(state.selected_model, "");
+        assert_eq!(state.selected_model_index(), 0);
     }
 
     #[test]
