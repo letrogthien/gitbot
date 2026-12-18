@@ -53,6 +53,13 @@ pub enum Action {
     RetryLabels,
 }
 
+pub struct MetadataEdit {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub assign: Option<u64>,
+    pub expected: Issue,
+}
+
 impl App {
     pub fn open() -> Result<Self> {
         let dirs = ProjectDirs::from("", "", "gitbot").context("No user data directory")?;
@@ -78,11 +85,7 @@ impl App {
         workspace.name = workspace.name.trim().into();
         ensure!(
             workspace.project <= i64::MAX as u64 && !workspace.name.is_empty(),
-            "Enter a workspace name and a valid project ID, or leave project blank"
-        );
-        ensure!(
-            workspace.project != 0 || workspace.remote.is_empty(),
-            "A source remote requires a project ID"
+            "Enter a profile name"
         );
         if !workspace.export_dir.is_empty() {
             ensure!(
@@ -110,6 +113,16 @@ impl App {
             }
             Ok(())
         })
+    }
+
+    pub fn delete_profile(&self, id: i64) -> Result<()> {
+        self.store
+            .delete(id, || match secret(id)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(err) => {
+                    Err(err).context("Could not remove the profile token from Linux Secret Service")
+                }
+            })
     }
 
     fn client(&self, workspace: &Workspace) -> Result<GitLab> {
@@ -241,17 +254,13 @@ impl App {
         };
         let auto_ai = automatic && settings.global_ai_opt_in && !settings.model.trim().is_empty();
         let summary = matches!(kind, Action::Summary) || (auto_ai && settings.auto_summary);
-        let source_profile = if matches!(kind, Action::Source) || (auto_ai && settings.auto_source)
-        {
-            self.store.source_profile(workspace.id, target.project)?
-        } else {
-            None
-        };
+        let source_profile = (matches!(kind, Action::Source) || (auto_ai && settings.auto_source))
+            .then_some(settings)
+            .filter(|profile| !profile.remote.trim().is_empty());
         if matches!(kind, Action::Source) {
             ensure!(
                 source_profile.is_some(),
-                "No source remote and branch configured for project {}",
-                target.project
+                "Set a source repository and branch in the selected profile"
             );
         }
         let draft = matches!(kind, Action::Draft) || (auto_ai && settings.auto_draft);
@@ -303,7 +312,7 @@ impl App {
                 ));
             }
             if let Some(profile) = source_profile {
-                detail.source = result_text(self.analyze_source(settings, &profile, &input));
+                detail.source = result_text(self.analyze_source(settings, profile, &input));
             }
             if draft && matches!(detail.delivery, Delivery::Ready | Delivery::Done) {
                 detail.draft = None;
@@ -405,6 +414,71 @@ impl App {
         let _lock = self.lock_target(workspace, target)?;
         let git = self.client(workspace)?;
         self.accept_with(workspace, target, draft, &git)
+    }
+
+    pub fn accept_metadata(
+        &self,
+        workspace: &Workspace,
+        event_id: u64,
+        edit: MetadataEdit,
+    ) -> Result<()> {
+        let target = self.target(workspace, event_id)?;
+        let _lock = self.lock_target(workspace, target)?;
+        let git = self.client(workspace)?;
+        self.accept_metadata_with(workspace, target, edit, &git)
+    }
+
+    fn accept_metadata_with(
+        &self,
+        workspace: &Workspace,
+        target: Target,
+        edit: MetadataEdit,
+        git: &GitLab,
+    ) -> Result<()> {
+        ensure!(
+            !edit.add.is_empty() || !edit.remove.is_empty() || edit.assign.is_some(),
+            "No metadata changes to apply"
+        );
+        ensure!(
+            edit.assign != Some(0) && edit.add.iter().all(|label| !edit.remove.contains(label)),
+            "Invalid or conflicting metadata changes"
+        );
+        verify_target(&edit.expected, target)?;
+        let mut detail = self
+            .target_detail(workspace, target)?
+            .context("Load Details before editing labels or assignees")?;
+        let current = git.target(target.kind, target.project, target.iid)?;
+        verify_target(&current, target)?;
+        if labels(&current.labels) != labels(&edit.expected.labels)
+            || assignee_ids(&current) != assignee_ids(&edit.expected)
+        {
+            detail.issue = current;
+            self.record(workspace, target, &detail)?;
+            bail!("Labels or assignees changed. Review the refreshed item and confirm again");
+        }
+        if !edit.add.is_empty() {
+            let allowed = git.labels(target.project)?;
+            ensure!(
+                edit.add.iter().all(|label| allowed.contains(label)),
+                "Only existing project labels can be added"
+            );
+        }
+        let assignees = edit.assign.map(|id| {
+            let mut existing = assignee_ids(&current);
+            existing.insert(id);
+            existing.into_iter().collect()
+        });
+        detail.issue = git
+            .update_target_metadata(
+                target.kind,
+                target.project,
+                target.iid,
+                &edit.add,
+                &edit.remove,
+                assignees,
+            )
+            .context("Metadata update not confirmed; load the item again before retrying")?;
+        self.record(workspace, target, &detail)
     }
 
     fn accept_with(
@@ -584,6 +658,10 @@ fn generate(workspace: &Workspace, task: &str, input: &str) -> Result<String> {
 
 fn labels(items: &[String]) -> BTreeSet<&str> {
     items.iter().map(String::as_str).collect()
+}
+
+fn assignee_ids(issue: &Issue) -> BTreeSet<u64> {
+    issue.assignees.iter().map(|user| user.id).collect()
 }
 
 static MENTIONS: LazyLock<Regex> = LazyLock::new(|| {
@@ -1045,7 +1123,7 @@ mod tests {
                 .action(&w, 4, Action::Source)
                 .unwrap_err()
                 .to_string()
-                .contains("project 9")
+                .contains("Set a source repository and branch in the selected profile")
         );
     }
 
@@ -1178,6 +1256,381 @@ mod tests {
         let completed = app.details(&w, 81).unwrap().unwrap();
         assert!(matches!(completed.delivery, Delivery::Done));
         assert!(completed.export_path.ends_with("project-99-mr-4.md"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn source_profile_snapshot_uses_profile_repo_and_committed_branch_for_any_project() {
+        let (_root, app, base_profile, _) = setup();
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.path().join("app.rs"), "fn main_branch_only() {}\n").unwrap();
+        run_git(&["add", "app.rs"]);
+        run_git(&["commit", "-m", "main commit"]);
+
+        run_git(&["checkout", "-b", "release-2"]);
+        std::fs::write(repo.path().join("app.rs"), "fn feature_branch_code() {}\n").unwrap();
+        run_git(&["add", "app.rs"]);
+        run_git(&["commit", "-m", "release-2 commit"]);
+
+        // Dirty uncommitted edit on the repo must never be read by source snapshots.
+        std::fs::write(
+            repo.path().join("app.rs"),
+            "fn uncommitted_worktree_edit() {}\n",
+        )
+        .unwrap();
+
+        let saved = app
+            .save(
+                Workspace {
+                    id: base_profile.id,
+                    name: "Account With Repo".into(),
+                    remote: repo.path().display().to_string(),
+                    branch: "release-2".into(),
+                    ..base_profile
+                },
+                None,
+            )
+            .unwrap();
+        let fresh_profile = app
+            .store
+            .save(
+                Workspace {
+                    name: "Fresh Account Profile".into(),
+                    remote: repo.path().display().to_string(),
+                    branch: "release-2".into(),
+                    ..Workspace::default()
+                },
+                1,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(fresh_profile.project, 0);
+        assert_eq!(saved.remote, repo.path().display().to_string());
+        assert_eq!(saved.branch, "release-2");
+
+        // Snapshot works against an issue from any project (e.g. project 999) using the profile's branch.
+        let cache = _root.path().join(format!("source-{}", saved.id));
+        let snap = analysis::snapshot(&cache, &saved.remote, &saved.branch, "feature_branch_code")
+            .unwrap();
+        assert!(snap.context.contains("feature_branch_code"));
+        assert!(!snap.context.contains("main_branch_only"));
+        assert!(!snap.context.contains("uncommitted_worktree_edit"));
+
+        // Profile without remote fails Action::Source without affecting Read.
+        let no_source = app
+            .save(
+                Workspace {
+                    id: saved.id,
+                    remote: String::new(),
+                    branch: String::new(),
+                    ..saved
+                },
+                None,
+            )
+            .unwrap();
+        let unmapped = Target {
+            project: 999,
+            kind: ResourceKind::Issue,
+            iid: 88,
+        };
+        app.ingest(&no_source, vec![todo(501, unmapped, "assigned")])
+            .unwrap();
+        assert!(
+            app.action(&no_source, 501, Action::Source)
+                .unwrap_err()
+                .to_string()
+                .contains("Set a source repository and branch in the selected profile")
+        );
+    }
+
+    #[test]
+    fn accept_metadata_routes_issue_and_mr_checks_stale_state_and_preserves_draft() {
+        let (_root, app, w, draft) = setup();
+        let mr = Target {
+            project: 99,
+            kind: ResourceKind::MergeRequest,
+            iid: 12,
+        };
+        app.ingest(
+            &w,
+            vec![todo(70, ITEM, "assigned"), todo(71, mr, "mentioned")],
+        )
+        .unwrap();
+
+        let mut issue_detail = app.target_detail(&w, ITEM).unwrap().unwrap();
+        issue_detail.issue = serde_json::from_value(json!({
+            "id": 4,
+            "iid": 4,
+            "project_id": 1,
+            "title": "Issue 4",
+            "description": "Desc",
+            "web_url": "https://example.invalid/1/4",
+            "labels": ["bug", "old"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": [{"id": 2, "username": "bob"}]
+        }))
+        .unwrap();
+        issue_detail.draft = Some(draft.clone());
+        issue_detail.delivery = Delivery::Ready;
+        app.record(&w, ITEM, &issue_detail).unwrap();
+
+        let mut mr_detail = issue_detail.clone();
+        mr_detail.issue = serde_json::from_value(json!({
+            "id": 12,
+            "iid": 12,
+            "project_id": 99,
+            "title": "MR 12",
+            "description": "Desc",
+            "web_url": "https://example.invalid/99/12",
+            "labels": ["needs-review"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": []
+        }))
+        .unwrap();
+        mr_detail.delivery = Delivery::CommentUnknown;
+        app.record(&w, mr, &mr_detail).unwrap();
+
+        // Validation errors occur locally without network calls.
+        assert!(
+            app.accept_metadata_with(
+                &w,
+                ITEM,
+                MetadataEdit {
+                    add: vec![],
+                    remove: vec![],
+                    assign: None,
+                    expected: issue_detail.issue.clone(),
+                },
+                &mock(vec![]).0,
+            )
+            .is_err()
+        );
+        assert!(
+            app.accept_metadata_with(
+                &w,
+                ITEM,
+                MetadataEdit {
+                    add: vec!["bug".into()],
+                    remove: vec!["bug".into()],
+                    assign: Some(0),
+                    expected: issue_detail.issue.clone(),
+                },
+                &mock(vec![]).0,
+            )
+            .is_err()
+        );
+
+        let issue_before = json!({
+            "id": 4,
+            "iid": 4,
+            "project_id": 1,
+            "title": "Issue 4",
+            "description": "Desc",
+            "web_url": "https://example.invalid/1/4",
+            "labels": ["bug", "old"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": [{"id": 2, "username": "bob"}]
+        });
+        let issue_after = json!({
+            "id": 4,
+            "iid": 4,
+            "project_id": 1,
+            "title": "Issue 4",
+            "description": "Desc",
+            "web_url": "https://example.invalid/1/4",
+            "labels": ["bug", "triaged"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": [{"id": 2, "username": "bob"}, {"id": 9, "username": "carol"}]
+        });
+        let issue_stale = json!({
+            "id": 4,
+            "iid": 4,
+            "project_id": 1,
+            "title": "Issue 4",
+            "description": "Desc",
+            "web_url": "https://example.invalid/1/4",
+            "labels": ["bug", "triaged", "changed-remotely"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": [{"id": 2, "username": "bob"}, {"id": 9, "username": "carol"}]
+        });
+        let mr_before = json!({
+            "id": 12,
+            "iid": 12,
+            "project_id": 99,
+            "title": "MR 12",
+            "description": "Desc",
+            "web_url": "https://example.invalid/99/12",
+            "labels": ["needs-review"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": []
+        });
+        let mr_after = json!({
+            "id": 12,
+            "iid": 12,
+            "project_id": 99,
+            "title": "MR 12",
+            "description": "Desc",
+            "web_url": "https://example.invalid/99/12",
+            "labels": ["needs-review", "ready"],
+            "author": {"id": 1, "username": "alice"},
+            "assignees": [{"id": 5, "username": "dave"}]
+        });
+
+        let (git, server) = mock(vec![
+            // 1) Valid issue metadata edit: GET issue -> GET labels -> PUT issue
+            ("GET /api/v4/projects/1/issues/4", 200, issue_before),
+            (
+                "GET /api/v4/projects/1/labels?per_page=100",
+                200,
+                json!([{"name": "bug"}, {"name": "triaged"}]),
+            ),
+            ("PUT /api/v4/projects/1/issues/4", 200, issue_after.clone()),
+            // 2) Missing project label rejected before any PUT:
+            ("GET /api/v4/projects/1/issues/4", 200, issue_after.clone()),
+            (
+                "GET /api/v4/projects/1/labels?per_page=100",
+                200,
+                json!([{"name": "bug"}]),
+            ),
+            // 3) Stale preview detected on GET before any PUT, refreshes stored item:
+            ("GET /api/v4/projects/1/issues/4", 200, issue_stale.clone()),
+            // 4) Valid MR metadata edit routes to merge_requests and preserves CommentUnknown:
+            ("GET /api/v4/projects/99/merge_requests/12", 200, mr_before),
+            (
+                "GET /api/v4/projects/99/labels?per_page=100",
+                200,
+                json!([{"name": "ready"}]),
+            ),
+            (
+                "PUT /api/v4/projects/99/merge_requests/12",
+                200,
+                mr_after.clone(),
+            ),
+            // 5) Permission failure on MR PUT fails without retry and leaves draft/delivery untouched:
+            ("GET /api/v4/projects/99/merge_requests/12", 200, mr_after),
+            (
+                "PUT /api/v4/projects/99/merge_requests/12",
+                403,
+                json!({"message": "Forbidden"}),
+            ),
+        ]);
+
+        // 1) Apply valid issue edit
+        app.accept_metadata_with(
+            &w,
+            ITEM,
+            MetadataEdit {
+                add: vec!["triaged".into()],
+                remove: vec!["old".into()],
+                assign: Some(9),
+                expected: issue_detail.issue.clone(),
+            },
+            &git,
+        )
+        .unwrap();
+        let saved_issue = app.details(&w, 70).unwrap().unwrap();
+        assert_eq!(saved_issue.issue.labels, vec!["bug", "triaged"]);
+        assert_eq!(saved_issue.issue.assignees.len(), 2);
+        assert!(saved_issue.draft == Some(draft.clone()));
+        assert!(saved_issue.delivery == Delivery::Ready);
+
+        // 2) Reject unknown project label without PUT
+        assert!(
+            app.accept_metadata_with(
+                &w,
+                ITEM,
+                MetadataEdit {
+                    add: vec!["does-not-exist".into()],
+                    remove: vec![],
+                    assign: None,
+                    expected: saved_issue.issue.clone(),
+                },
+                &git,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("existing project labels")
+        );
+
+        // 3) Reject stale preview and refresh stored issue without PUT
+        assert!(
+            app.accept_metadata_with(
+                &w,
+                ITEM,
+                MetadataEdit {
+                    add: vec![],
+                    remove: vec!["bug".into()],
+                    assign: None,
+                    expected: saved_issue.issue,
+                },
+                &git,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
+        );
+        let refreshed = app.details(&w, 70).unwrap().unwrap();
+        assert!(
+            refreshed
+                .issue
+                .labels
+                .contains(&"changed-remotely".to_owned())
+        );
+
+        // 4) MR metadata edit
+        app.accept_metadata_with(
+            &w,
+            mr,
+            MetadataEdit {
+                add: vec!["ready".into()],
+                remove: vec![],
+                assign: Some(5),
+                expected: mr_detail.issue.clone(),
+            },
+            &git,
+        )
+        .unwrap();
+        let saved_mr = app.details(&w, 71).unwrap().unwrap();
+        assert_eq!(saved_mr.issue.labels, vec!["needs-review", "ready"]);
+        assert_eq!(saved_mr.issue.assignees.len(), 1);
+        assert!(saved_mr.delivery == Delivery::CommentUnknown);
+        assert!(saved_mr.draft == Some(draft));
+
+        // 5) Permission failure leaves MR state and delivery intact without retry
+        assert!(
+            app.accept_metadata_with(
+                &w,
+                mr,
+                MetadataEdit {
+                    add: vec![],
+                    remove: vec!["ready".into()],
+                    assign: None,
+                    expected: saved_mr.issue,
+                },
+                &git,
+            )
+            .is_err()
+        );
+        let after_403 = app.details(&w, 71).unwrap().unwrap();
+        assert_eq!(after_403.issue.labels, vec!["needs-review", "ready"]);
+        assert!(after_403.delivery == Delivery::CommentUnknown);
+
         server.join().unwrap();
     }
 }

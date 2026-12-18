@@ -1,7 +1,7 @@
 use gitbot::{
     gitlab::{ResourceKind, Todo},
     store::{Detail, Draft, Workspace},
-    workflow::{Action, App},
+    workflow::{Action, App, MetadataEdit},
 };
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use regex::Regex;
@@ -185,7 +185,6 @@ struct ManualActionPlan {
 struct WorkspaceFormInput {
     name: String,
     base: String,
-    project: u64,
     enabled: bool,
     auto_read: bool,
     auto_summary: bool,
@@ -218,6 +217,7 @@ struct AppState {
     backoff_until: HashMap<AccountKey, Instant>,
     consecutive_poll_failures: HashMap<AccountKey, u32>,
     ai_disclosed_workspaces: HashSet<i64>,
+    deleting_profiles: HashSet<i64>,
 }
 
 impl AppState {
@@ -289,8 +289,10 @@ impl AppState {
     }
 
     fn is_workspace_busy(&self, workspace_id: i64) -> bool {
-        self.workspace_by_id(workspace_id)
-            .is_some_and(|w| self.is_account_busy(&workspace_account_key(&w)))
+        self.deleting_profiles.contains(&workspace_id)
+            || self
+                .workspace_by_id(workspace_id)
+                .is_some_and(|w| self.is_account_busy(&workspace_account_key(&w)))
     }
 
     fn is_selected_target_busy(&self) -> bool {
@@ -324,7 +326,10 @@ impl AppState {
         DetailControls {
             can_read: can_act,
             can_summary: can_act,
-            can_source: can_act,
+            can_source: can_act
+                && self
+                    .selected_workspace_cloned()
+                    .is_some_and(|ws| !ws.remote.trim().is_empty()),
             can_draft: can_act,
             can_export: can_act && has_detail,
             can_retry_labels: can_act && labels_pending,
@@ -549,6 +554,9 @@ impl AppState {
     }
 
     fn begin_poll(&mut self, ws: &Workspace) -> bool {
+        if self.deleting_profiles.contains(&ws.id) {
+            return false;
+        }
         let key = workspace_account_key(ws);
         if self.polling_accounts.contains_key(&key) {
             return false;
@@ -770,6 +778,34 @@ impl AppState {
         }
         reload_models
     }
+
+    fn apply_profile_deleted(&mut self, id: i64) -> Option<Workspace> {
+        self.deleting_profiles.remove(&id);
+        self.ai_disclosed_workspaces.remove(&id);
+        let removed_account = self.workspace_by_id(id).map(|w| workspace_account_key(&w));
+        self.workspaces.retain(|w| w.id != id);
+        if let Some(account_key) = removed_account
+            && !self
+                .workspaces
+                .iter()
+                .any(|w| workspace_account_key(w) == account_key)
+        {
+            self.account_errors.remove(&account_key);
+            self.poll_errors.remove(&account_key);
+            self.backoff_until.remove(&account_key);
+            self.consecutive_poll_failures.remove(&account_key);
+            self.inboxes.remove(&account_key);
+        }
+        let prev_selected = self.selected_workspace;
+        let keep_selected = self
+            .selected_workspace
+            .filter(|selected| self.workspaces.iter().any(|w| w.id == *selected));
+        self.selected_workspace = keep_selected.or_else(|| self.workspaces.first().map(|w| w.id));
+        if self.selected_workspace != prev_selected {
+            self.clear_selected_todo();
+        }
+        self.selected_workspace_cloned()
+    }
 }
 
 struct Widgets {
@@ -801,13 +837,17 @@ struct Widgets {
     btn_read: gtk::Button,
     btn_summary: gtk::Button,
     btn_source: gtk::Button,
+    source_config_label: gtk::Label,
+    btn_metadata: gtk::Button,
     btn_draft: gtk::Button,
     btn_export: gtk::Button,
     btn_retry_labels: gtk::Button,
 
     export_path_label: gtk::Label,
     summary_label: gtk::Label,
+    copy_summary: gtk::Button,
     source_label: gtk::Label,
+    copy_source: gtk::Button,
     discussion_label: gtk::Label,
 
     draft_hint_label: gtk::Label,
@@ -876,7 +916,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     let header = gtk::HeaderBar::new();
     let add_button = gtk::Button::with_label("+ Profile");
     add_button.set_tooltip_text(Some(
-        "Connect a GitLab account inbox or add an optional project source mapping",
+        "Connect a GitLab account or configure a source repository for analysis",
     ));
     let settings_button = gtk::Button::with_label("Settings");
     settings_button.set_sensitive(false);
@@ -917,7 +957,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     workspace_list.set_selection_mode(gtk::SelectionMode::Single);
     workspace_list.set_show_separators(true);
     let ws_placeholder = gtk::Label::new(Some(
-        "No accounts yet.\nClick '+ Profile' to connect a GitLab account or add a project source mapping.",
+        "No accounts yet.\nClick '+ Profile' to connect a GitLab account.",
     ));
     ws_placeholder.set_wrap(true);
     ws_placeholder.add_css_class("dim-caption");
@@ -1071,7 +1111,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     let btn_summary = gtk::Button::with_label("Summarize (AI)");
     let btn_source = gtk::Button::with_label("Analyze Source (AI)");
     btn_source.set_tooltip_text(Some(
-        "Run source analysis if a source profile is configured for this target's project",
+        "Analyze the repository and branch set on the selected profile (even if the item is in another GitLab project)",
     ));
     let btn_draft = gtk::Button::with_label("Draft Reply (AI)");
     actions_row_1.append(&btn_read);
@@ -1079,6 +1119,8 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     actions_row_1.append(&btn_source);
     actions_row_1.append(&btn_draft);
     detail_container.append(&actions_row_1);
+    let source_config_label = make_body_label("");
+    detail_container.append(&source_config_label);
 
     let actions_row_2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let btn_export = gtk::Button::with_label("Export Markdown");
@@ -1088,6 +1130,8 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     ));
     actions_row_2.append(&btn_export);
     actions_row_2.append(&btn_retry_labels);
+    let btn_metadata = gtk::Button::with_label("Labels & Assign");
+    actions_row_2.append(&btn_metadata);
     detail_container.append(&actions_row_2);
 
     // Export path
@@ -1100,11 +1144,13 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
 
     // Summary section
     let summary_label = make_body_label("No summary yet.");
-    detail_container.append(&make_section_frame("Summary", &summary_label));
+    let (summary_frame, copy_summary) = make_generated_frame("Summary", &summary_label);
+    detail_container.append(&summary_frame);
 
     // Source analysis section
     let source_label = make_body_label("No source analysis yet.");
-    detail_container.append(&make_section_frame("Source Analysis", &source_label));
+    let (source_frame, copy_source) = make_generated_frame("Source Analysis", &source_label);
+    detail_container.append(&source_frame);
 
     // Discussion section
     let discussion_label = make_body_label("Target content has not been loaded yet.");
@@ -1143,6 +1189,24 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
         .child(&draft_comment_view)
         .build();
     draft_box.append(&draft_scroll);
+    let copy_draft = gtk::Button::with_label("Copy");
+    copy_draft.set_halign(gtk::Align::End);
+    copy_draft.set_sensitive(false);
+    draft_box.append(&copy_draft);
+    {
+        let buffer = draft_comment_view.buffer();
+        let button = copy_draft.clone();
+        buffer.connect_changed(move |buffer| {
+            let (start, end) = buffer.bounds();
+            button.set_sensitive(!buffer.text(&start, &end, false).trim().is_empty());
+        });
+        copy_draft.connect_clicked(move |button| {
+            let (start, end) = buffer.bounds();
+            button
+                .clipboard()
+                .set_text(&buffer.text(&start, &end, false));
+        });
+    }
 
     let draft_mentions_label = gtk::Label::new(Some("Detected mentions: (none)"));
     draft_mentions_label.set_xalign(0.0);
@@ -1266,12 +1330,16 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
             btn_read: btn_read.clone(),
             btn_summary: btn_summary.clone(),
             btn_source: btn_source.clone(),
+            source_config_label,
+            btn_metadata: btn_metadata.clone(),
             btn_draft: btn_draft.clone(),
             btn_export: btn_export.clone(),
             btn_retry_labels: btn_retry_labels.clone(),
             export_path_label,
             summary_label,
+            copy_summary,
             source_label,
+            copy_source,
             discussion_label,
             draft_hint_label,
             draft_comment_view,
@@ -1423,6 +1491,10 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     }
 
     // Wire Accept & Send button
+    {
+        let ctx = Rc::clone(&ctx);
+        btn_metadata.connect_clicked(move |_| ctx.open_metadata_dialog());
+    }
     {
         let ctx = Rc::clone(&ctx);
         accept_button.connect_clicked(move |_| {
@@ -1739,6 +1811,223 @@ impl UiContext {
         });
     }
 
+    fn open_metadata_dialog(self: &Rc<Self>) {
+        let Some((ws, todo, detail)) = ({
+            let state = self.state.borrow();
+            state
+                .plan_manual_action(Action::Read)
+                .and_then(|plan| Some((plan.workspace, plan.todo, state.current_detail.clone()?)))
+        }) else {
+            return;
+        };
+        let expected = detail.issue.clone();
+        let dialog = gtk::Dialog::builder()
+            .title("Edit labels and assignees")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(500)
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog.add_button("Preview", gtk::ResponseType::Apply);
+        let body = dialog.content_area();
+        body.set_spacing(8);
+        body.set_margin_top(12);
+        body.set_margin_bottom(12);
+        body.set_margin_start(12);
+        body.set_margin_end(12);
+
+        let labels_display = if expected.labels.is_empty() {
+            "(none)".to_owned()
+        } else {
+            expected.labels.join(", ")
+        };
+        let assignees_display = if expected.assignees.is_empty() {
+            "(none)".to_owned()
+        } else {
+            expected
+                .assignees
+                .iter()
+                .map(|u| format!("@{} ({})", u.username, u.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let info = format!(
+            "{} — {}\nLabels: {}\nAssignees: {}",
+            format_todo_target(&todo),
+            expected.title,
+            labels_display,
+            assignees_display,
+        );
+        body.append(&make_body_label(&info));
+
+        let mut known_users: Vec<(u64, String)> = Vec::new();
+        let mut push_user = |id: u64, username: &str| {
+            if id > 0
+                && !username.is_empty()
+                && !known_users.iter().any(|(existing, _)| *existing == id)
+            {
+                known_users.push((id, username.to_owned()));
+            }
+        };
+        push_user(expected.author.id, &expected.author.username);
+        for user in &expected.assignees {
+            push_user(user.id, &user.username);
+        }
+        for note in &detail.notes {
+            push_user(note.author.id, &note.author.username);
+        }
+        if !known_users.is_empty() {
+            let participants = known_users
+                .iter()
+                .take(8)
+                .map(|(id, name)| format!("@{name} ({id})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hint = gtk::Label::new(Some(&format!("Thread users: {participants}")));
+            hint.set_xalign(0.0);
+            hint.set_wrap(true);
+            hint.set_selectable(true);
+            hint.add_css_class("dim-caption");
+            body.append(&hint);
+        }
+
+        let add = make_entry("", "Add labels (comma-separated)");
+        let remove = make_entry("", "Remove labels (comma-separated)");
+        let assign = make_entry("", "Assign: GitLab user ID (keeps current assignees)");
+        let error = make_body_label("");
+        error.add_css_class("badge-error");
+        error.set_visible(false);
+        for entry in [&add, &remove, &assign] {
+            body.append(entry);
+        }
+        body.append(&error);
+
+        let ctx = Rc::clone(self);
+        dialog.connect_response(move |dialog, response| {
+            if response != gtk::ResponseType::Apply {
+                dialog.close();
+                return;
+            }
+            let add = parse_label_list(&add.text());
+            let remove = parse_label_list(&remove.text());
+            let raw = assign.text();
+            let assign = if raw.trim().is_empty() {
+                None
+            } else {
+                let Some(id) = raw.trim().parse::<u64>().ok().filter(|id| *id > 0) else {
+                    show_dialog_error(&error, "Enter a positive GitLab user ID.");
+                    return;
+                };
+                Some(id)
+            };
+            if (add.is_empty() && remove.is_empty() && assign.is_none())
+                || add.iter().any(|name| remove.contains(name))
+            {
+                show_dialog_error(
+                    &error,
+                    "Enter at least one change. Do not add and remove the same label.",
+                );
+                return;
+            }
+            if add.is_empty()
+                && remove.is_empty()
+                && assign.is_some_and(|id| expected.assignees.iter().any(|u| u.id == id))
+            {
+                show_dialog_error(&error, "That user is already assigned to this item.");
+                return;
+            }
+            error.set_visible(false);
+
+            let confirmation = gtk::Dialog::builder()
+                .title("Confirm GitLab changes")
+                .transient_for(dialog)
+                .modal(true)
+                .build();
+            confirmation.add_button("Back", gtk::ResponseType::Cancel);
+            confirmation.add_button("Accept", gtk::ResponseType::Accept);
+            let add_text = if add.is_empty() {
+                "(none)".to_owned()
+            } else {
+                add.join(", ")
+            };
+            let remove_text = if remove.is_empty() {
+                "(none)".to_owned()
+            } else {
+                remove.join(", ")
+            };
+            let assign_text = assign.map_or_else(
+                || "no change".to_owned(),
+                |id| {
+                    known_users
+                        .iter()
+                        .find(|(known_id, _)| *known_id == id)
+                        .map_or_else(|| id.to_string(), |(_, name)| format!("@{name} ({id})"))
+                },
+            );
+            let changes = format!(
+                "{info}\n\nAdd labels: {add_text}\nRemove labels: {remove_text}\nAssign user (retaining existing): {assign_text}"
+            );
+            let confirm_body = confirmation.content_area();
+            confirm_body.set_margin_top(12);
+            confirm_body.set_margin_bottom(12);
+            confirm_body.set_margin_start(12);
+            confirm_body.set_margin_end(12);
+            confirm_body.append(&make_body_label(&changes));
+            let (ctx, ws, todo, expected, parent) = (
+                ctx.clone(),
+                ws.clone(),
+                todo.clone(),
+                expected.clone(),
+                dialog.clone(),
+            );
+            confirmation.connect_response(move |confirm, response| {
+                confirm.close();
+                if response == gtk::ResponseType::Accept {
+                    parent.close();
+                    ctx.spawn_metadata_edit(
+                        ws.clone(),
+                        todo.clone(),
+                        MetadataEdit {
+                            add: add.clone(),
+                            remove: remove.clone(),
+                            assign,
+                            expected: expected.clone(),
+                        },
+                    );
+                }
+            });
+            confirmation.present();
+        });
+        dialog.present();
+    }
+
+    fn spawn_metadata_edit(self: &Rc<Self>, ws: Workspace, todo: Todo, edit: MetadataEdit) {
+        let account_key = workspace_account_key(&ws);
+        let target_key = todo_target_key(&todo);
+        if !self.state.borrow_mut().begin_target_action(
+            &ws,
+            &todo,
+            "Applying approved GitLab changes…".into(),
+        ) {
+            return;
+        }
+        self.render_busy_indicator();
+        self.render_detail();
+        let (app, tx) = (self.app.clone(), self.tx.clone());
+        thread::spawn(move || {
+            let result = app
+                .accept_metadata(&ws, todo.id, edit)
+                .map_err(|err| format!("{err:#}"));
+            let detail = app.details(&ws, todo.id).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(UiEvent::ItemActionFinished {
+                account_key,
+                target_key,
+                result,
+                detail,
+            });
+        });
+    }
+
     fn handle_event(self: &Rc<Self>, event: UiEvent) {
         match event {
             UiEvent::WorkspacesLoaded {
@@ -1910,6 +2199,18 @@ impl UiContext {
             .send_notification(Some(&notification_id), &notification);
     }
 
+    fn on_profile_deleted(self: &Rc<Self>, id: i64) {
+        let selected_ws = self.state.borrow_mut().apply_profile_deleted(id);
+        self.render_busy_indicator();
+        self.render_sidebar();
+        self.render_workspace_header_and_error();
+        self.render_inbox();
+        self.render_detail();
+        if let Some(ws) = selected_ws {
+            self.load_inbox_async(ws);
+        }
+    }
+
     fn on_workspace_saved(self: &Rc<Self>, saved: Workspace, ai_acknowledged: bool) {
         let model_load = {
             let mut state = self.state.borrow_mut();
@@ -1970,7 +2271,6 @@ impl UiContext {
         struct RowData {
             id: i64,
             name: String,
-            project: u64,
             enabled: bool,
             busy: bool,
             error: Option<String>,
@@ -1985,7 +2285,6 @@ impl UiContext {
                 .map(|ws| RowData {
                     id: ws.id,
                     name: ws.name.clone(),
-                    project: ws.project,
                     enabled: ws.enabled,
                     busy: state.is_workspace_busy(ws.id),
                     error: state.account_error(ws).map(str::to_owned),
@@ -2021,8 +2320,7 @@ impl UiContext {
             vbox.append(&top);
 
             let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let mapping = format_project_mapping(item.project);
-            let proj = gtk::Label::new(Some(&mapping));
+            let proj = gtk::Label::new(Some("Account Inbox"));
             proj.set_xalign(0.0);
             proj.set_hexpand(true);
             proj.set_ellipsize(pango::EllipsizeMode::End);
@@ -2254,6 +2552,17 @@ impl UiContext {
         self.widgets.btn_read.set_sensitive(controls.can_read);
         self.widgets.btn_summary.set_sensitive(controls.can_summary);
         self.widgets.btn_source.set_sensitive(controls.can_source);
+        self.widgets
+            .btn_metadata
+            .set_sensitive(controls.can_read && detail.is_some());
+        let source = self
+            .state
+            .borrow()
+            .selected_workspace_cloned()
+            .filter(|ws| !ws.remote.trim().is_empty());
+        self.widgets
+            .source_config_label
+            .set_text(&format_source_config_label(source.as_ref()));
         self.widgets.btn_draft.set_sensitive(controls.can_draft);
         self.widgets.btn_export.set_sensitive(controls.can_export);
         self.widgets
@@ -2291,6 +2600,8 @@ impl UiContext {
             self.widgets.draft_add_entry.set_text("");
             self.widgets.draft_remove_entry.set_text("");
             self.widgets.draft_baseline_label.set_text("(none)");
+            self.widgets.copy_summary.set_sensitive(false);
+            self.widgets.copy_source.set_sensitive(false);
             return;
         }
 
@@ -2306,13 +2617,25 @@ impl UiContext {
                 self.widgets.issue_link.set_visible(true);
             }
 
-            if detail.issue.labels.is_empty() {
-                self.widgets.issue_labels.set_text("Labels: (none)");
+            let labels_text = if detail.issue.labels.is_empty() {
+                "(none)".to_owned()
             } else {
-                self.widgets
-                    .issue_labels
-                    .set_text(&format!("Labels: {}", detail.issue.labels.join(", ")));
-            }
+                detail.issue.labels.join(", ")
+            };
+            let assignees_text = if detail.issue.assignees.is_empty() {
+                "(none)".to_owned()
+            } else {
+                detail
+                    .issue
+                    .assignees
+                    .iter()
+                    .map(|u| format!("@{}", u.username))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            self.widgets.issue_labels.set_text(&format!(
+                "Labels: {labels_text} · Assignees: {assignees_text}"
+            ));
 
             if detail.status.is_empty() {
                 self.widgets.status_box.set_visible(false);
@@ -2346,16 +2669,24 @@ impl UiContext {
                 self.widgets
                     .summary_label
                     .set_text("No summary yet. Click 'Summarize (AI)' to generate one.");
+                self.widgets.copy_summary.set_sensitive(false);
             } else {
                 self.widgets.summary_label.set_text(&detail.summary);
+                self.widgets
+                    .copy_summary
+                    .set_sensitive(!detail.summary.trim().is_empty());
             }
 
             if detail.source.is_empty() {
-                self.widgets.source_label.set_text(
-                    "No source analysis yet. Click 'Analyze Source (AI)' to run (requires a mapped source for this project).",
-                );
+                self.widgets
+                    .source_label
+                    .set_text("No source analysis yet.");
+                self.widgets.copy_source.set_sensitive(false);
             } else {
                 self.widgets.source_label.set_text(&detail.source);
+                self.widgets
+                    .copy_source
+                    .set_sensitive(!detail.source.trim().is_empty());
             }
 
             self.widgets
@@ -2425,9 +2756,11 @@ impl UiContext {
             self.widgets
                 .summary_label
                 .set_text("Not run yet. Click 'Summarize (AI)' to fetch and summarize.");
-            self.widgets.source_label.set_text(
-                "Not run yet. Click 'Analyze Source (AI)' to analyze against a mapped source repository for this project.",
-            );
+            self.widgets.copy_summary.set_sensitive(false);
+            self.widgets
+                .source_label
+                .set_text("Not run yet. Analyze Source uses the selected profile's repository.");
+            self.widgets.copy_source.set_sensitive(false);
             self.widgets.discussion_label.set_text(
                 "Only To-Do metadata is stored locally. Click 'Load Details' to fetch the target description and discussion.",
             );
@@ -2542,7 +2875,7 @@ impl UiContext {
 
         let intro = gtk::Label::new(Some(
             "Monitors all pending To-Dos for the GitLab account (issue assignments/mentions and MR mentions across all projects). \
-             Project ID, source remote, and branch are optional and only map a repository for Source Analysis. \
+             Source Analysis reads the optional repository and branch set on this profile. \
              Multiple profiles for the same account share one Inbox without duplicate desktop alerts.",
         ));
         intro.set_xalign(0.0);
@@ -2556,27 +2889,10 @@ impl UiContext {
 
         let name_entry = make_entry(&initial.name, "e.g. Work GitLab or Backend Source");
         let base_entry = make_entry(&initial.base, "https://gitlab.com");
-        let project_text = if initial.project == 0 {
-            String::new()
-        } else {
-            initial.project.to_string()
-        };
-        let project_entry = make_entry(
-            &project_text,
-            if is_new {
-                "Optional: numeric project ID for source mapping (blank = account only)"
-            } else {
-                "No project mapped (account inbox only)"
-            },
-        );
         if !is_new {
             base_entry.set_sensitive(false);
             base_entry.set_tooltip_text(Some(
                 "GitLab instance is fixed once created; add another profile for a different instance.",
-            ));
-            project_entry.set_sensitive(false);
-            project_entry.set_tooltip_text(Some(
-                "Project mapping ID is fixed once created; add another profile on the same account to map another project.",
             ));
         }
 
@@ -2595,9 +2911,9 @@ impl UiContext {
 
         let remote_entry = make_entry(
             &initial.remote,
-            "Optional: Git remote URL or local repo path (requires Project ID)",
+            "Optional: Git remote URL or local repository path",
         );
-        let initial_branch_text = if is_new && initial.project == 0 && initial.remote.is_empty() {
+        let initial_branch_text = if is_new && initial.remote.is_empty() {
             ""
         } else {
             initial.branch.as_str()
@@ -2606,23 +2922,15 @@ impl UiContext {
             initial_branch_text,
             "Optional: branch name when source remote is set (default: main)",
         );
-        if !is_new && initial.project == 0 && initial.remote.is_empty() {
-            let tip = "Account-only profile has no Project ID. Add another profile with a Project ID to map a source repository.";
-            remote_entry.set_sensitive(false);
-            remote_entry.set_tooltip_text(Some(tip));
-            branch_entry.set_sensitive(false);
-            branch_entry.set_tooltip_text(Some(tip));
-        }
 
         let export_entry = make_entry(
             &initial.export_dir,
             "Optional: absolute directory path (default: local app data)",
         );
 
-        let rows: [(&str, gtk::Widget); 8] = [
+        let rows: [(&str, gtk::Widget); 7] = [
             ("Display name:", name_entry.clone().upcast()),
             ("GitLab URL:", base_entry.clone().upcast()),
-            ("Project ID (optional):", project_entry.clone().upcast()),
             ("GitLab token:", token_entry.clone().upcast()),
             ("Background sync:", enabled_switch.clone().upcast()),
             ("Source remote (optional):", remote_entry.clone().upcast()),
@@ -2685,7 +2993,7 @@ impl UiContext {
         let auto_summary = gtk::CheckButton::with_label("Auto-summarize target (AI / OpenCode)");
         auto_summary.set_active(initial.auto_summary);
         let auto_source = gtk::CheckButton::with_label(
-            "Auto-analyze mapped source snapshot (AI / OpenCode; skipped if project has no mapped source)",
+            "Auto-analyze items from any project using this profile’s source (AI / OpenCode)",
         );
         auto_source.set_active(initial.auto_source);
         let auto_draft = gtk::CheckButton::with_label(
@@ -2719,7 +3027,7 @@ impl UiContext {
         disclosure_box.add_css_class("disclosure-banner");
         let disclosure_text = gtk::Label::new(Some(
             "AI Data Disclosure: Local OpenCode may connect to a remote model provider. \
-             When AI automation is enabled, descriptions and comments from any project in this account inbox, plus bounded read-only source snippets for mapped projects, may be sent to the configured provider. GitLab tokens are never sent to OpenCode.",
+             When AI automation is enabled, descriptions and comments from any project in this account inbox, plus bounded read-only snippets of this profile's repository, may be sent to the configured provider. GitLab tokens are never sent to OpenCode.",
         ));
         disclosure_text.set_xalign(0.0);
         disclosure_text.set_wrap(true);
@@ -2775,6 +3083,123 @@ impl UiContext {
         save_spinner.set_visible(false);
         let cancel_btn = gtk::Button::with_label("Cancel");
         let save_btn = gtk::Button::with_label("Save");
+        let delete_btn = if !is_new {
+            let delete = gtk::Button::with_label("Delete profile");
+            delete.add_css_class("destructive-action");
+            footer.append(&delete);
+            let (ctx, parent, ws, error) = (
+                self.clone(),
+                dialog.clone(),
+                initial.clone(),
+                dialog_error.clone(),
+            );
+            let (save_c, cancel_c, spinner_c) =
+                (save_btn.clone(), cancel_btn.clone(), save_spinner.clone());
+            delete.connect_clicked(move |delete_btn| {
+                let confirm = gtk::Dialog::builder()
+                    .title("Delete local profile?")
+                    .transient_for(&parent)
+                    .modal(true)
+                    .build();
+                confirm.add_button("Cancel", gtk::ResponseType::Cancel);
+                confirm.add_button("Delete", gtk::ResponseType::Accept);
+                let confirm_body = confirm.content_area();
+                confirm_body.set_margin_top(12);
+                confirm_body.set_margin_bottom(12);
+                confirm_body.set_margin_start(12);
+                confirm_body.set_margin_end(12);
+                confirm_body.append(&make_body_label(&format!(
+                    "Remove '{}' and its stored token? Shared Inbox history, drafts, exports, source repositories, and GitLab items will not be deleted.",
+                    ws.name
+                )));
+                let (ctx, parent, error, id) =
+                    (ctx.clone(), parent.clone(), error.clone(), ws.id);
+                let (delete_c, save_c, cancel_c, spinner_c) = (
+                    delete_btn.clone(),
+                    save_c.clone(),
+                    cancel_c.clone(),
+                    spinner_c.clone(),
+                );
+                confirm.connect_response(move |confirm, response| {
+                    confirm.close();
+                    if response != gtk::ResponseType::Accept {
+                        return;
+                    }
+                    {
+                        let mut state = ctx.state.borrow_mut();
+                        if state.is_workspace_busy(id) {
+                            show_dialog_error(
+                                &error,
+                                "Wait for running profile operations to finish, then try again.",
+                            );
+                            return;
+                        }
+                        state.deleting_profiles.insert(id);
+                    }
+                    error.set_visible(false);
+                    delete_c.set_sensitive(false);
+                    save_c.set_sensitive(false);
+                    cancel_c.set_sensitive(false);
+                    spinner_c.set_visible(true);
+                    spinner_c.start();
+
+                    let (del_tx, del_rx) = mpsc::channel::<Result<(), String>>();
+                    let app = ctx.app.clone();
+                    thread::spawn(move || {
+                        let res = app.delete_profile(id).map_err(|err| format!("{err:#}"));
+                        let _ = del_tx.send(res);
+                    });
+
+                    let (ctx_d, parent_d, error_d) =
+                        (ctx.clone(), parent.clone(), error.clone());
+                    let (delete_d, save_d, cancel_d, spinner_d) = (
+                        delete_c.clone(),
+                        save_c.clone(),
+                        cancel_c.clone(),
+                        spinner_c.clone(),
+                    );
+                    glib::timeout_add_local(Duration::from_millis(50), move || {
+                        match del_rx.try_recv() {
+                            Ok(Ok(())) => {
+                                spinner_d.stop();
+                                spinner_d.set_visible(false);
+                                parent_d.close();
+                                ctx_d.on_profile_deleted(id);
+                                glib::ControlFlow::Break
+                            }
+                            Ok(Err(err)) => {
+                                ctx_d.state.borrow_mut().deleting_profiles.remove(&id);
+                                spinner_d.stop();
+                                spinner_d.set_visible(false);
+                                delete_d.set_sensitive(true);
+                                save_d.set_sensitive(true);
+                                cancel_d.set_sensitive(true);
+                                show_dialog_error(&error_d, &err);
+                                glib::ControlFlow::Break
+                            }
+                            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                ctx_d.state.borrow_mut().deleting_profiles.remove(&id);
+                                spinner_d.stop();
+                                spinner_d.set_visible(false);
+                                delete_d.set_sensitive(true);
+                                save_d.set_sensitive(true);
+                                cancel_d.set_sensitive(true);
+                                show_dialog_error(
+                                    &error_d,
+                                    "Profile delete worker terminated unexpectedly.",
+                                );
+                                glib::ControlFlow::Break
+                            }
+                        }
+                    });
+                });
+                confirm.present();
+            });
+            Some(delete)
+        } else {
+            None
+        };
         save_btn.add_css_class("suggested-action");
         footer.append(&save_spinner);
         footer.append(&cancel_btn);
@@ -2799,7 +3224,6 @@ impl UiContext {
             save_btn.connect_clicked(move |btn| {
                 let name = name_entry.text().trim().to_owned();
                 let base = base_entry.text().trim().to_owned();
-                let project_raw = project_entry.text().trim().to_owned();
                 let token_raw = token_entry.text().to_string();
                 let remote = remote_entry.text().trim().to_owned();
                 let branch_raw = branch_entry.text().trim().to_owned();
@@ -2810,20 +3234,6 @@ impl UiContext {
                 }
                 if base.is_empty() {
                     show_dialog_error(&dialog_error, "GitLab instance URL is required.");
-                    return;
-                }
-                let project = match parse_optional_project_id(&project_raw) {
-                    Ok(project) => project,
-                    Err(msg) => {
-                        show_dialog_error(&dialog_error, msg);
-                        return;
-                    }
-                };
-                if project == 0 && !remote.is_empty() {
-                    show_dialog_error(
-                        &dialog_error,
-                        "A source remote requires a Project ID. Leave Source remote blank for an account-only profile, or enter a numeric Project ID.",
-                    );
                     return;
                 }
                 if initial_workspace.id == 0 && token_raw.trim().is_empty() {
@@ -2849,7 +3259,6 @@ impl UiContext {
                     WorkspaceFormInput {
                         name,
                         base,
-                        project,
                         enabled: enabled_switch.is_active(),
                         auto_read: auto_read.is_active(),
                         auto_summary: auto_summary.is_active(),
@@ -2867,6 +3276,9 @@ impl UiContext {
                 dialog_error.set_visible(false);
                 btn.set_sensitive(false);
                 cancel_btn.set_sensitive(false);
+                if let Some(delete_btn) = &delete_btn {
+                    delete_btn.set_sensitive(false);
+                }
                 save_spinner.set_visible(true);
                 save_spinner.start();
 
@@ -2881,6 +3293,7 @@ impl UiContext {
                 let dialog_c = dialog.clone();
                 let save_btn_c = btn.clone();
                 let cancel_btn_c = cancel_btn.clone();
+                let delete_btn_c = delete_btn.clone();
                 let spinner_c = save_spinner.clone();
                 let error_lbl_c = dialog_error.clone();
                 let ai_acknowledged = any_ai && disclosure_check.is_active();
@@ -2899,6 +3312,9 @@ impl UiContext {
                             spinner_c.set_visible(false);
                             save_btn_c.set_sensitive(true);
                             cancel_btn_c.set_sensitive(true);
+                            if let Some(delete_btn) = &delete_btn_c {
+                                delete_btn.set_sensitive(true);
+                            }
                             show_dialog_error(&error_lbl_c, &err);
                             glib::ControlFlow::Break
                         }
@@ -2908,6 +3324,9 @@ impl UiContext {
                             spinner_c.set_visible(false);
                             save_btn_c.set_sensitive(true);
                             cancel_btn_c.set_sensitive(true);
+                            if let Some(delete_btn) = &delete_btn_c {
+                                delete_btn.set_sensitive(true);
+                            }
                             show_dialog_error(
                                 &error_lbl_c,
                                 "Profile save worker terminated unexpectedly.",
@@ -2947,6 +3366,39 @@ fn make_section_frame(title: &str, child: &impl IsA<gtk::Widget>) -> gtk::Frame 
     let frame = gtk::Frame::new(Some(title));
     frame.set_child(Some(child));
     frame
+}
+
+fn make_generated_frame(title: &str, label: &gtk::Label) -> (gtk::Frame, gtk::Button) {
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    content.set_margin_top(4);
+    content.set_margin_bottom(4);
+    content.set_margin_start(4);
+    content.set_margin_end(4);
+    let copy = gtk::Button::with_label("Copy");
+    copy.set_halign(gtk::Align::End);
+    copy.set_sensitive(false);
+    let label_for_copy = label.clone();
+    copy.connect_clicked(move |button| button.clipboard().set_text(&label_for_copy.text()));
+    content.append(&copy);
+    content.append(
+        &gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(125)
+            .child(label)
+            .build(),
+    );
+    (make_section_frame(title, &content), copy)
+}
+
+fn format_source_config_label(source: Option<&Workspace>) -> String {
+    match source {
+        Some(ws) => format!(
+            "Source checked: {} (branch {}) — profile repository (may differ from this item's GitLab project)",
+            ws.remote, ws.branch
+        ),
+        None => "No source repository configured on this profile (Analyze Source unavailable)."
+            .to_owned(),
+    }
 }
 
 fn show_dialog_error(label: &gtk::Label, message: &str) {
@@ -3010,27 +3462,8 @@ fn format_notification(workspace_name: &str, todo: &Todo) -> (String, String) {
     )
 }
 
-fn format_project_mapping(project: u64) -> String {
-    if project == 0 {
-        "Account only".into()
-    } else {
-        format!("Source project {project}")
-    }
-}
-
 fn format_workspace_heading(ws: &Workspace) -> String {
     format!("{} · Account Inbox", ws.name)
-}
-
-fn parse_optional_project_id(text: &str) -> Result<u64, &'static str> {
-    if text.trim().is_empty() {
-        return Ok(0);
-    }
-    text.trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|id| (1..=i64::MAX as u64).contains(id))
-        .ok_or("Enter a positive numeric Project ID or leave it blank.")
 }
 
 fn resolve_branch(remote: &str, branch: &str) -> String {
@@ -3111,9 +3544,12 @@ fn format_ai_disclosure_body(
         )
     };
     let extra = if matches!(action, Action::Source) {
-        "Selected read-only source snippets from the matched project's configured repository and branch (if mapped) will also be included."
+        format!(
+            "Selected read-only snippets from {} (branch {}) will also be included.",
+            ws.remote, ws.branch
+        )
     } else {
-        "No repository source code is fetched or sent for this step."
+        "No repository source code is fetched or sent for this step.".to_owned()
     };
 
     format!(
@@ -3139,7 +3575,7 @@ fn build_saved_workspace(initial: &Workspace, form: WorkspaceFormInput) -> Works
         id: initial.id,
         name: form.name,
         base: form.base,
-        project: form.project,
+        project: initial.project,
         account_id: 0,
         enabled: form.enabled,
         auto_read: form.auto_read,
@@ -3899,8 +4335,6 @@ mod tests {
                 .0
                 .contains("Project 99 · !4")
         );
-        assert_eq!(parse_optional_project_id("  "), Ok(0));
-        assert!(parse_optional_project_id("0").is_err());
     }
 
     #[test]
@@ -4134,13 +4568,17 @@ mod tests {
         assert!(default_body.contains("GitLab tokens are never sent to OpenCode"));
 
         ws.endpoint = "http://127.0.0.1:4096".into();
+        ws.remote = "/tmp/repo-a".into();
+        ws.branch = "release".into();
         let source_body =
             format_ai_disclosure_body(&ws, &todo, Action::Source, "anthropic/claude-sonnet-4");
         assert!(source_body.contains(
             "OpenCode service: Auto-discovered local OpenCode V2 (fallback: http://127.0.0.1:4096)"
         ));
         assert!(source_body.contains("Selected model: anthropic/claude-sonnet-4"));
-        assert!(source_body.contains("Selected read-only source snippets"));
+        assert!(
+            source_body.contains("Selected read-only snippets from /tmp/repo-a (branch release)")
+        );
     }
 
     #[test]
@@ -4177,7 +4615,6 @@ mod tests {
             WorkspaceFormInput {
                 name: "Work Updated".into(),
                 base: "https://gitlab.example".into(),
-                project: 0,
                 enabled: true,
                 auto_read: true,
                 auto_summary: true,
@@ -4216,5 +4653,58 @@ mod tests {
 
         // Saving again with the same endpoint does not force a model reload.
         assert!(!state.apply_workspace_saved(saved, true));
+    }
+
+    #[test]
+    fn deleting_profiles_updates_selection_preserves_sibling_inbox_and_clears_last() {
+        let mut p1 = sample_workspace(1, "https://gitlab.example", 7, 0);
+        p1.remote = "/tmp/repo-a".into();
+        p1.branch = "main".into();
+        let mut p2 = sample_workspace(2, "https://gitlab.example", 7, 0);
+        p2.remote = "/tmp/repo-b".into();
+        p2.branch = "release".into();
+        let todo = sample_todo(99, 50, ResourceKind::Issue, 4, "assigned");
+        let acct = workspace_account_key(&p1);
+
+        let mut state = AppState::default();
+        state.apply_workspaces_loaded(vec![p1.clone(), p2.clone()]);
+        state.apply_inbox_loaded(acct.clone(), Ok(vec![todo.clone()]));
+        let (sel_ws, sel_todo, req_id) = state.select_todo(0).unwrap();
+        assert!(state.apply_detail_loaded(
+            req_id,
+            acct.clone(),
+            sel_ws.id,
+            sel_todo.id,
+            todo_target_key(&sel_todo),
+            Ok(None),
+        ));
+        assert!(state.detail_controls().can_source);
+        assert!(format_source_config_label(Some(&p1)).contains("/tmp/repo-a"));
+        assert!(
+            format_source_config_label(Some(&p1))
+                .contains("may differ from this item's GitLab project")
+        );
+
+        // While deletion is in flight, busy/poll guards block concurrent actions.
+        state.deleting_profiles.insert(p1.id);
+        assert!(state.is_workspace_busy(p1.id));
+        assert!(!state.begin_poll(&p1));
+
+        // Deleting p1 promotes p2 and keeps the shared account inbox intact.
+        let next = state.apply_profile_deleted(p1.id).unwrap();
+        assert_eq!(next.id, p2.id);
+        assert_eq!(state.selected_workspace, Some(p2.id));
+        assert!(state.inbox_for(&p2).is_some());
+        assert_eq!(state.poll_profile(&p2).unwrap().id, p2.id);
+
+        // Deleting the last profile clears selection, inbox, and errors cleanly.
+        state.poll_errors.insert(acct, "transient".into());
+        assert!(state.apply_profile_deleted(p2.id).is_none());
+        assert_eq!(state.selected_workspace, None);
+        assert!(state.workspaces.is_empty());
+        assert!(state.inboxes.is_empty());
+        assert!(state.poll_errors.is_empty());
+        assert!(!state.detail_controls().can_source);
+        assert!(format_source_config_label(None).contains("Analyze Source unavailable"));
     }
 }

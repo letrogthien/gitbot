@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::PathBuf, time::Duration};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Workspace {
@@ -171,8 +171,21 @@ impl Store {
                 [ResourceKind::Issue.api_segment()],
             )?;
         }
-        if version < SCHEMA_VERSION {
+        if version < 3 {
             normalize_instances(&tx)?;
+        }
+        if version < SCHEMA_VERSION {
+            tx.execute_batch(
+                "CREATE TABLE workspace_v4 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, base TEXT NOT NULL,
+                    project INTEGER NOT NULL, account INTEGER NOT NULL, settings TEXT NOT NULL,
+                    synced INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO workspace_v4(id,base,project,account,settings,synced)
+                    SELECT id,base,project,account,json_set(settings,'$.auto_source',json('false')),synced FROM workspace;
+                 DROP TABLE workspace;
+                 ALTER TABLE workspace_v4 RENAME TO workspace;",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -190,6 +203,18 @@ impl Store {
             profiles.push(profile);
         }
         Ok(profiles)
+    }
+
+    pub fn delete(&self, id: i64, credential: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut db = self.open()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(
+            tx.execute("DELETE FROM workspace WHERE id=?", [id])? == 1,
+            "Profile no longer exists"
+        );
+        credential()?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn account(&self, id: i64) -> Result<u64> {
@@ -229,7 +254,7 @@ impl Store {
         )?;
         ensure!(
             changed == 1,
-            "Workspace instance, project and account are fixed; create a different workspace for another project"
+            "Profile identity is fixed; create a new profile for another account"
         );
         credential(w.id)?;
         tx.commit()?;
@@ -347,7 +372,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn source_profile(&self, id: i64, project: u64) -> Result<Option<Workspace>> {
+    #[cfg(test)]
+    fn source_profile(&self, id: i64, project: u64) -> Result<Option<Workspace>> {
         let text: Option<String> = self
             .open()?
             .query_row(
@@ -750,8 +776,8 @@ mod tests {
         assert!(restart_notify);
         assert!(restart_new.is_empty());
 
-        // Upgraded workspace schema allows binding a distinct account to the same (base, project),
-        // while still rejecting a duplicate (base, project, account).
+        // Upgraded v4 schema allows binding a distinct account and also creating multiple
+        // profiles on the same (base, account) without uniqueness conflicts on old project IDs.
         let distinct_acct = store
             .save(
                 Workspace {
@@ -765,29 +791,10 @@ mod tests {
             )
             .unwrap();
         assert_ne!(distinct_acct.id, 1);
-        assert!(
-            store
-                .save(
-                    Workspace {
-                        name: "proj-10-acct-7-dup".into(),
-                        base: "https://gitlab.example".into(),
-                        project: 10,
-                        ..Workspace::default()
-                    },
-                    7,
-                    |_| Ok(()),
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn canonical_migration_keeps_v2_sync_and_rolls_back_profile_conflicts() {
-        let (_dir, store) = make_store();
-        store.init().unwrap();
-        let canonical = store
+        let second_for_acct = store
             .save(
                 Workspace {
+                    name: "proj-10-acct-7-second".into(),
                     base: "https://gitlab.example".into(),
                     project: 10,
                     ..Workspace::default()
@@ -796,28 +803,95 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap();
-        let alias = store
-            .save(
-                Workspace {
-                    base: "https://GitLab.Example:443/api/v4".into(),
-                    project: 20,
-                    ..Workspace::default()
-                },
-                7,
-                |_| Ok(()),
+        assert!(second_for_acct.id > distinct_acct.id);
+    }
+
+    #[test]
+    fn canonical_migration_keeps_v2_sync_and_rolls_back_profile_conflicts() {
+        let (_dir, store) = make_store();
+        let canonical = Workspace {
+            id: 1,
+            base: "https://gitlab.example".into(),
+            project: 10,
+            ..Workspace::default()
+        };
+        let alias = Workspace {
+            id: 2,
+            base: "https://GitLab.Example:443/api/v4".into(),
+            project: 20,
+            ..Workspace::default()
+        };
+        let event = sample_todo(1, 20, ResourceKind::Issue, 7, "mentioned");
+        let detail = sample_detail(20, 7, "Comment unknown", Delivery::CommentUnknown);
+        let stale = sample_detail(20, 7, "Draft ready", Delivery::Ready);
+        let db = store.open().unwrap();
+        db.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY, base TEXT NOT NULL, project INTEGER NOT NULL,
+                account INTEGER NOT NULL, settings TEXT NOT NULL, synced INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(base,project,account)
+            );
+            CREATE TABLE account_sync (
+                base TEXT NOT NULL, account INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(base,account)
+            );
+            CREATE TABLE account_event (
+                base TEXT NOT NULL, account INTEGER NOT NULL, id INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY(base,account,id)
+            );
+            CREATE TABLE target_detail (
+                base TEXT NOT NULL, account INTEGER NOT NULL, project INTEGER NOT NULL,
+                kind TEXT NOT NULL, iid INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(base,account,project,kind,iid)
+            );
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO workspace(id,base,project,account,settings,synced) VALUES (?,?,?,?,?,0)",
+            params![
+                canonical.id,
+                canonical.base,
+                canonical.project,
+                7u64,
+                serde_json::to_string(&canonical).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO workspace(id,base,project,account,settings,synced) VALUES (?,?,?,?,?,0)",
+            params![
+                alias.id,
+                alias.base,
+                10u64,
+                7u64,
+                serde_json::to_string(&alias).unwrap()
+            ],
+        )
+        .unwrap();
+        for b in [&canonical.base, &alias.base] {
+            db.execute(
+                "INSERT INTO account_sync(base,account,synced) VALUES (?,7,1)",
+                [b],
             )
             .unwrap();
-        let event = sample_todo(1, 20, ResourceKind::Issue, 7, "mentioned");
-        store.discover(canonical.id, vec![event.clone()]).unwrap();
-        store.discover(alias.id, vec![event.clone()]).unwrap();
-        let detail = sample_detail(20, 7, "Comment unknown", Delivery::CommentUnknown);
-        store
-            .record_target(alias.id, 20, ResourceKind::Issue, 7, &detail)
+            db.execute(
+                "INSERT INTO account_event(base,account,id,data) VALUES (?,7,?,?)",
+                params![b, event.id, serde_json::to_string(&event).unwrap()],
+            )
             .unwrap();
-        let db = store.open().unwrap();
-        db.pragma_update(None, "user_version", 2).unwrap();
-        db.execute("UPDATE workspace SET project=10 WHERE id=?", [alias.id])
-            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO target_detail(base,account,project,kind,iid,data) VALUES (?,7,20,?,?,?)",
+            params![
+                &alias.base,
+                ResourceKind::Issue.api_segment(),
+                7u64,
+                serde_json::to_string(&detail).unwrap()
+            ],
+        )
+        .unwrap();
         assert!(
             store
                 .init()
@@ -833,10 +907,16 @@ mod tests {
         assert_eq!(store.identity(alias.id).unwrap().0, alias.base);
         db.execute("UPDATE workspace SET project=20 WHERE id=?", [alias.id])
             .unwrap();
-        let stale = sample_detail(20, 7, "Draft ready", Delivery::Ready);
-        store
-            .record_target(canonical.id, 20, ResourceKind::Issue, 7, &stale)
-            .unwrap();
+        db.execute(
+            "INSERT INTO target_detail(base,account,project,kind,iid,data) VALUES (?,7,20,?,?,?)",
+            params![
+                &canonical.base,
+                ResourceKind::Issue.api_segment(),
+                7u64,
+                serde_json::to_string(&stale).unwrap()
+            ],
+        )
+        .unwrap();
         assert!(
             store
                 .init()
@@ -853,6 +933,11 @@ mod tests {
         db.execute("DELETE FROM target_detail WHERE base=?", [&canonical.base])
             .unwrap();
         store.init().unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
         assert_eq!(store.identity(alias.id).unwrap().0, canonical.base);
         assert_eq!(store.inbox(canonical.id).unwrap().len(), 1);
         assert!(store.discover(alias.id, vec![event]).unwrap().1);
@@ -1272,5 +1357,224 @@ mod tests {
         let (second, notify2) = store.discover(w.id, vec![e2.clone()]).unwrap();
         assert!(notify2);
         assert_eq!(second, vec![e2]);
+    }
+
+    #[test]
+    fn v3_to_v4_migration_pauses_auto_source_and_preserves_profiles_and_history() {
+        let (_dir, store) = make_store();
+        let p1 = Workspace {
+            id: 1,
+            name: "Legacy Backend".into(),
+            base: "https://gitlab.example".into(),
+            project: 42,
+            enabled: true,
+            auto_read: true,
+            auto_summary: true,
+            auto_source: true,
+            auto_draft: true,
+            global_ai_opt_in: true,
+            remote: "ssh://git@gitlab.example/team/backend.git".into(),
+            branch: "release/v2".into(),
+            export_dir: "/tmp/exports".into(),
+            endpoint: "http://127.0.0.1:49374".into(),
+            model: "provider/model".into(),
+            ..Workspace::default()
+        };
+        let p2 = Workspace {
+            id: 2,
+            name: "Account Inbox".into(),
+            base: "https://gitlab.example".into(),
+            project: 0,
+            auto_source: true,
+            ..Workspace::default()
+        };
+        let event = sample_todo(77, 99, ResourceKind::MergeRequest, 12, "mentioned");
+        let detail = sample_detail(99, 12, "Draft ready", Delivery::Ready);
+        {
+            let db = store.open().unwrap();
+            db.execute_batch(
+                "CREATE TABLE workspace (
+                    id INTEGER PRIMARY KEY, base TEXT NOT NULL, project INTEGER NOT NULL,
+                    account INTEGER NOT NULL, settings TEXT NOT NULL, synced INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(base,project,account)
+                );
+                CREATE TABLE account_sync (
+                    base TEXT NOT NULL, account INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(base,account)
+                );
+                CREATE TABLE account_event (
+                    base TEXT NOT NULL, account INTEGER NOT NULL, id INTEGER NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY(base,account,id)
+                );
+                CREATE TABLE target_detail (
+                    base TEXT NOT NULL, account INTEGER NOT NULL, project INTEGER NOT NULL,
+                    kind TEXT NOT NULL, iid INTEGER NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY(base,account,project,kind,iid)
+                );
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            for p in [&p1, &p2] {
+                db.execute(
+                    "INSERT INTO workspace(id,base,project,account,settings,synced) VALUES (?,?,?,?,?,1)",
+                    params![p.id, p.base, p.project, 7u64, serde_json::to_string(p).unwrap()],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO account_sync(base,account,synced) VALUES ('https://gitlab.example',7,1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO account_event(base,account,id,data) VALUES ('https://gitlab.example',7,?,?)",
+                params![event.id, serde_json::to_string(&event).unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO target_detail(base,account,project,kind,iid,data) VALUES ('https://gitlab.example',7,99,?,?,?)",
+                params![
+                    ResourceKind::MergeRequest.api_segment(),
+                    12u64,
+                    serde_json::to_string(&detail).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+
+        store.init().unwrap();
+        let migrated = store.workspaces().unwrap();
+        assert_eq!(migrated.len(), 2);
+        assert_eq!(migrated[0].id, 1);
+        assert_eq!(migrated[0].name, "Legacy Backend");
+        assert_eq!(
+            migrated[0].remote,
+            "ssh://git@gitlab.example/team/backend.git"
+        );
+        assert_eq!(migrated[0].branch, "release/v2");
+        assert_eq!(migrated[0].model, "provider/model");
+        assert!(migrated[0].auto_read);
+        assert!(migrated[0].auto_summary);
+        assert!(migrated[0].auto_draft);
+        assert!(migrated[0].global_ai_opt_in);
+        assert!(!migrated[0].auto_source);
+        assert!(!migrated[1].auto_source);
+
+        assert_eq!(store.inbox(1).unwrap(), vec![event]);
+        assert!(
+            store
+                .target_detail(1, 99, ResourceKind::MergeRequest, 12)
+                .unwrap()
+                .is_some()
+        );
+
+        // User can re-enable auto_source and add another profile on the same account.
+        let mut updated = migrated[0].clone();
+        updated.auto_source = true;
+        let saved = store.save(updated, 7, |_| Ok(())).unwrap();
+        assert!(saved.auto_source);
+        let third = store
+            .save(
+                Workspace {
+                    name: "Third".into(),
+                    base: "https://gitlab.example".into(),
+                    ..Workspace::default()
+                },
+                7,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(third.id > 2);
+    }
+
+    #[test]
+    fn delete_removes_only_profile_and_never_reuses_ids_or_deletes_shared_history() {
+        let (_dir, store) = make_store();
+        store.init().unwrap();
+        let p1 = store
+            .save(
+                Workspace {
+                    name: "First".into(),
+                    base: "https://gitlab.example".into(),
+                    remote: "/tmp/repo-a".into(),
+                    ..Workspace::default()
+                },
+                7,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let p2 = store
+            .save(
+                Workspace {
+                    name: "Second".into(),
+                    base: "https://gitlab.example".into(),
+                    remote: "/tmp/repo-b".into(),
+                    ..Workspace::default()
+                },
+                7,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let event = sample_todo(55, 10, ResourceKind::Issue, 4, "assigned");
+        let detail = sample_detail(10, 4, "Draft ready", Delivery::Ready);
+        store.discover(p1.id, vec![event.clone()]).unwrap();
+        store
+            .record_target(p1.id, 10, ResourceKind::Issue, 4, &detail)
+            .unwrap();
+
+        // Credential deletion error rolls back SQLite deletion.
+        assert!(
+            store
+                .delete(p1.id, || Err(anyhow::anyhow!("keyring unavailable")))
+                .is_err()
+        );
+        assert_eq!(store.workspaces().unwrap().len(), 2);
+
+        // Deleting p1 preserves p2 and shared account history.
+        store.delete(p1.id, || Ok(())).unwrap();
+        assert!(store.delete(p1.id, || Ok(())).is_err());
+        assert_eq!(
+            store
+                .workspaces()
+                .unwrap()
+                .iter()
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            vec![p2.id]
+        );
+        assert_eq!(store.inbox(p2.id).unwrap(), vec![event.clone()]);
+        assert_eq!(
+            store
+                .target_detail(p2.id, 10, ResourceKind::Issue, 4)
+                .unwrap()
+                .unwrap()
+                .status,
+            "Draft ready"
+        );
+
+        // Deleting the last profile leaves profiles empty without reusing deleted IDs or losing history.
+        store.delete(p2.id, || Ok(())).unwrap();
+        assert!(store.workspaces().unwrap().is_empty());
+
+        let p3 = store
+            .save(
+                Workspace {
+                    name: "Reconnected".into(),
+                    base: "https://gitlab.example".into(),
+                    ..Workspace::default()
+                },
+                7,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(p3.id > p2.id);
+        assert_eq!(store.inbox(p3.id).unwrap(), vec![event]);
+        assert!(
+            store
+                .target_detail(p3.id, 10, ResourceKind::Issue, 4)
+                .unwrap()
+                .is_some()
+        );
     }
 }

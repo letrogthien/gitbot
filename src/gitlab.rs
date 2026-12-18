@@ -428,6 +428,57 @@ impl GitLab {
         self.set_target_labels(ResourceKind::Issue, project, iid, add, remove)
     }
 
+    pub(crate) fn update_target_metadata(
+        &self,
+        kind: ResourceKind,
+        project: u64,
+        iid: u64,
+        add: &[String],
+        remove: &[String],
+        assignees: Option<Vec<u64>>,
+    ) -> Result<Issue> {
+        ensure!(
+            !add.is_empty() || !remove.is_empty() || assignees.is_some(),
+            "No metadata changes to apply"
+        );
+        ensure!(
+            assignees
+                .as_ref()
+                .is_none_or(|ids| !ids.is_empty() && ids.iter().all(|id| *id > 0)),
+            "Assignees must be positive GitLab user IDs and cannot clear existing assignees"
+        );
+        validate_label_list(add)?;
+        validate_label_list(remove)?;
+        let segment = kind.api_segment();
+        let url = self.endpoint(&format!("projects/{project}/{segment}/{iid}"))?;
+        let mut payload = serde_json::Map::new();
+        if !add.is_empty() {
+            payload.insert("add_labels".into(), add.join(",").into());
+        }
+        if !remove.is_empty() {
+            payload.insert("remove_labels".into(), remove.join(",").into());
+        }
+        if let Some(ids) = &assignees {
+            payload.insert("assignee_ids".into(), serde_json::json!(ids));
+        }
+        let response = self.send_mutation(Method::PUT, &url, &payload)?;
+        ensure_success(Method::PUT, &url, &response)?;
+        let updated: Issue = decode_json(response, &url)?;
+        ensure!(
+            updated.project_id == Some(project) && updated.iid == iid,
+            "GitLab returned an unexpected item after editing metadata"
+        );
+        ensure!(
+            add.iter().all(|label| updated.labels.contains(label))
+                && remove.iter().all(|label| !updated.labels.contains(label))
+                && assignees.as_ref().is_none_or(|ids| ids
+                    .iter()
+                    .all(|id| updated.assignees.iter().any(|user| user.id == *id))),
+            "GitLab did not confirm the requested labels or assignees; refresh the item before retrying"
+        );
+        Ok(updated)
+    }
+
     fn endpoint(&self, relative: &str) -> Result<Url> {
         let url = self
             .api_base
@@ -2080,5 +2131,117 @@ mod tests {
             req.target
                 .starts_with("/api/v4/projects/77/merge_requests/19")
         }));
+    }
+
+    #[test]
+    fn update_target_metadata_routes_issue_and_mr_and_rejects_unconfirmed_assignees() {
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                r#"{
+                    "iid": 4,
+                    "project_id": 12,
+                    "title": "Issue title",
+                    "description": "",
+                    "web_url": "https://gitlab.example/p/-/issues/4",
+                    "labels": ["keep", "triaged"],
+                    "author": {"id": 1, "username": "alice"},
+                    "assignees": [{"id": 2, "username": "bob"}, {"id": 9, "username": "carol"}]
+                }"#,
+            ),
+            MockResponse::json(
+                200,
+                r#"{
+                    "iid": 19,
+                    "project_id": 77,
+                    "title": "MR title",
+                    "description": "",
+                    "web_url": "https://gitlab.example/p/-/merge_requests/19",
+                    "labels": ["ready"],
+                    "author": {"id": 1, "username": "alice"},
+                    "assignees": [{"id": 9, "username": "carol"}]
+                }"#,
+            ),
+            // GitLab CE style single-assignee replacement omits existing assignee 2:
+            MockResponse::json(
+                200,
+                r#"{
+                    "iid": 4,
+                    "project_id": 12,
+                    "title": "Issue title",
+                    "description": "",
+                    "web_url": "https://gitlab.example/p/-/issues/4",
+                    "labels": ["keep"],
+                    "author": {"id": 1, "username": "alice"},
+                    "assignees": [{"id": 9, "username": "carol"}]
+                }"#,
+            ),
+            // 403 permission error must fail without retries:
+            MockResponse::json(403, r#"{"message": "403 Forbidden"}"#),
+        ]);
+
+        let gl = GitLab::new(&server.base_url(), "tok-meta").unwrap();
+        assert!(
+            gl.update_target_metadata(ResourceKind::Issue, 12, 4, &[], &[], None)
+                .is_err()
+        );
+        assert!(
+            gl.update_target_metadata(ResourceKind::Issue, 12, 4, &[], &[], Some(vec![]))
+                .is_err()
+        );
+
+        let updated_issue = gl
+            .update_target_metadata(
+                ResourceKind::Issue,
+                12,
+                4,
+                &["triaged".into()],
+                &["wip".into()],
+                Some(vec![2, 9]),
+            )
+            .unwrap();
+        assert_eq!(updated_issue.labels, vec!["keep", "triaged"]);
+        assert_eq!(updated_issue.assignees.len(), 2);
+
+        let updated_mr = gl
+            .update_target_metadata(
+                ResourceKind::MergeRequest,
+                77,
+                19,
+                &["ready".into()],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated_mr.labels, vec!["ready"]);
+
+        let dropped_assignee = gl
+            .update_target_metadata(ResourceKind::Issue, 12, 4, &[], &[], Some(vec![2, 9]))
+            .expect_err("dropping an existing assignee must fail");
+        assert!(format!("{dropped_assignee:#}").contains("did not confirm"));
+
+        assert!(
+            gl.update_target_metadata(ResourceKind::Issue, 12, 4, &["triaged".into()], &[], None,)
+                .is_err()
+        );
+
+        let reqs = server.finish();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].target, "/api/v4/projects/12/issues/4");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+            serde_json::json!({
+                "add_labels": "triaged",
+                "remove_labels": "wip",
+                "assignee_ids": [2, 9]
+            })
+        );
+        assert_eq!(reqs[1].method, "PUT");
+        assert_eq!(reqs[1].target, "/api/v4/projects/77/merge_requests/19");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({"add_labels": "ready"})
+        );
     }
 }
