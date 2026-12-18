@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GitLab Inbox
+Comment=Monitor GitLab issue assignments and mentions
+Exec=gitbot
+Icon=mail-unread
+Terminal=false
+Categories=Development;
+StartupNotify=true

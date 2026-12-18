@@ -1,0 +1,24 @@
+[package]
+name = "gitbot"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+directories = "6"
+gtk = { package = "gtk4", version = "0.10", optional = true }
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[features]
+desktop = ["dep:gtk"]
+
+[[bin]]
+name = "gitbot"
+path = "src/main.rs"
+required-features = ["desktop"]
