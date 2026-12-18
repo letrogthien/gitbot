@@ -51,7 +51,7 @@ impl Default for Workspace {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Draft {
     pub comment: String,
     pub add: Vec<String>,
@@ -195,31 +195,37 @@ impl Store {
         Ok(())
     }
 
-    pub fn ui_selected_model(&self) -> Result<String> {
+    pub fn ui_setting(&self, key: &str) -> Result<String> {
         Ok(self
             .open()?
-            .query_row(
-                "SELECT value FROM app_setting WHERE key='ui_selected_model'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT value FROM app_setting WHERE key=?", [key], |row| {
+                row.get(0)
+            })
             .optional()?
             .unwrap_or_default())
     }
 
-    pub fn set_ui_selected_model(&self, model: &str) -> Result<()> {
-        let model = model.trim();
+    pub fn set_ui_setting(&self, key: &str, value: &str) -> Result<()> {
+        let trimmed = value.trim();
         let db = self.open()?;
-        if model.is_empty() {
-            db.execute("DELETE FROM app_setting WHERE key='ui_selected_model'", [])?;
+        if trimmed.is_empty() {
+            db.execute("DELETE FROM app_setting WHERE key=?", [key])?;
         } else {
             db.execute(
-                "INSERT INTO app_setting(key,value) VALUES ('ui_selected_model',?)
+                "INSERT INTO app_setting(key,value) VALUES (?,?)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [model],
+                params![key, trimmed],
             )?;
         }
         Ok(())
+    }
+
+    pub fn ui_selected_model(&self) -> Result<String> {
+        self.ui_setting("ui_selected_model")
+    }
+
+    pub fn set_ui_selected_model(&self, model: &str) -> Result<()> {
+        self.set_ui_setting("ui_selected_model", model)
     }
 
     pub fn workspaces(&self) -> Result<Vec<Workspace>> {

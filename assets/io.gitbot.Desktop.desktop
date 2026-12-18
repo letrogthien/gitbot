@@ -2,7 +2,7 @@
 Type=Application
 Name=GitLab Inbox
 Comment=Monitor GitLab issue assignments and mentions
-Exec=gitbot
+Exec=gitbot-desktop
 Icon=mail-unread
 Terminal=false
 Categories=Development;
