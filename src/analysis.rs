@@ -15,6 +15,8 @@ use tempfile::Builder;
 
 const OPENCODE_GENERATE_PATH: &str = "/api/experimental/generate/text";
 const OPENCODE_TOKEN_ENV: &str = "GITBOT_OPENCODE_TOKEN";
+const OPENCODE_PASSWORD_ENV: &str = "GITBOT_OPENCODE_PASSWORD";
+const OPENCODE_BASIC_USER: &str = "opencode";
 const OPENCODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENCODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
@@ -106,6 +108,14 @@ fn generate_with_token(
                 bail!("{OPENCODE_TOKEN_ENV} contains invalid header characters");
             }
             request = request.bearer_auth(token);
+        }
+    } else if let Ok(password) = std::env::var(OPENCODE_PASSWORD_ENV) {
+        // `opencode serve` protected by OPENCODE_PASSWORD uses HTTP Basic auth.
+        if !password.is_empty() {
+            if password.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                bail!("{OPENCODE_PASSWORD_ENV} contains invalid header characters");
+            }
+            request = request.basic_auth(OPENCODE_BASIC_USER, Some(password));
         }
     }
 
@@ -1458,9 +1468,25 @@ fn merge_line_windows(
     merged
 }
 
-/// Atomically export an issue's Markdown bundle into `directory` using a stable
-/// filename derived solely from `(project, iid)`.
-pub fn export(directory: &Path, project: u64, iid: u64, markdown: &str) -> Result<PathBuf> {
+#[cfg(test)]
+fn export(directory: &Path, project: u64, iid: u64, markdown: &str) -> Result<PathBuf> {
+    export_target(
+        directory,
+        project,
+        crate::gitlab::ResourceKind::Issue,
+        iid,
+        markdown,
+    )
+}
+
+/// Atomically export Markdown without collisions between issues and MRs.
+pub fn export_target(
+    directory: &Path,
+    project: u64,
+    kind: crate::gitlab::ResourceKind,
+    iid: u64,
+    markdown: &str,
+) -> Result<PathBuf> {
     if directory.as_os_str().is_empty() {
         bail!("export directory must not be empty");
     }
@@ -1483,7 +1509,11 @@ pub fn export(directory: &Path, project: u64, iid: u64, markdown: &str) -> Resul
         }
     }
 
-    let file_name = format!("project-{project}-issue-{iid}.md");
+    let label = match kind {
+        crate::gitlab::ResourceKind::Issue => "issue",
+        crate::gitlab::ResourceKind::MergeRequest => "mr",
+    };
+    let file_name = format!("project-{project}-{label}-{iid}.md");
     let target = directory.join(&file_name);
 
     if let Ok(meta) = fs::symlink_metadata(&target)

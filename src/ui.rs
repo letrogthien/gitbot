@@ -1,5 +1,5 @@
 use gitbot::{
-    gitlab::Todo,
+    gitlab::{ResourceKind, Todo},
     store::{Detail, Draft, Workspace},
     workflow::{Action, App},
 };
@@ -80,6 +80,8 @@ const CSS: &str = r#"
 static MENTIONS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^\w./-])@([A-Za-z0-9_.-]+)").expect("valid mention regex"));
 
+type TargetKey = (u64, ResourceKind, u64);
+
 enum UiEvent {
     WorkspacesLoaded {
         result: Result<Vec<Workspace>, String>,
@@ -91,13 +93,12 @@ enum UiEvent {
     },
     DetailLoaded {
         workspace_id: i64,
-        iid: u64,
+        todo_id: u64,
         result: Result<Option<Detail>, String>,
     },
     PollDiscovered {
         workspace_id: i64,
         workspace_name: String,
-        project: u64,
         new: Vec<Todo>,
         notify: bool,
         inbox: Option<Vec<Todo>>,
@@ -107,17 +108,18 @@ enum UiEvent {
         poll_error: Option<String>,
         auto_error: Option<String>,
         inbox: Option<Vec<Todo>>,
-        updated_iids: Vec<u64>,
+        updated_todo_ids: Vec<u64>,
+        updated_targets: HashSet<TargetKey>,
     },
-    IssueActionFinished {
+    ItemActionFinished {
         workspace_id: i64,
-        iid: u64,
+        todo_id: u64,
         result: Result<(), String>,
         detail: Result<Option<Detail>, String>,
     },
     AcceptFinished {
         workspace_id: i64,
-        iid: u64,
+        todo_id: u64,
         result: Result<(), String>,
         detail: Result<Option<Detail>, String>,
     },
@@ -128,7 +130,7 @@ struct AppState {
     workspaces: Vec<Workspace>,
     selected_workspace: Option<i64>,
     inboxes: HashMap<i64, Vec<Todo>>,
-    selected_issue: Option<(i64, u64, Todo)>,
+    selected_todo: Option<(i64, Todo)>,
     current_detail: Option<Detail>,
     detail_loading: bool,
     polling_workspaces: HashSet<i64>,
@@ -140,6 +142,31 @@ struct AppState {
 }
 
 impl AppState {
+    fn account_profiles(&self, profile: &Workspace) -> impl Iterator<Item = &Workspace> {
+        let base = profile.base.clone();
+        let account_id = profile.account_id;
+        self.workspaces
+            .iter()
+            .filter(move |w| w.base == base && w.account_id == account_id)
+    }
+
+    fn poll_profile(&self, profile: &Workspace) -> Option<&Workspace> {
+        self.account_profiles(profile)
+            .filter(|w| w.enabled)
+            .min_by_key(|w| (w.project != 0, w.id))
+    }
+
+    fn account_is_polling(&self, profile: &Workspace) -> bool {
+        self.account_profiles(profile)
+            .any(|w| self.polling_workspaces.contains(&w.id))
+    }
+
+    fn account_profile_ids(&self, id: i64) -> Vec<i64> {
+        self.workspace_by_id(id)
+            .map(|w| self.account_profiles(&w).map(|w| w.id).collect())
+            .unwrap_or_default()
+    }
+
     fn selected_workspace_cloned(&self) -> Option<Workspace> {
         let id = self.selected_workspace?;
         self.workspaces.iter().find(|w| w.id == id).cloned()
@@ -150,15 +177,16 @@ impl AppState {
     }
 
     fn is_workspace_busy(&self, workspace_id: i64) -> bool {
-        self.polling_workspaces.contains(&workspace_id)
+        self.workspace_by_id(workspace_id)
+            .is_some_and(|w| self.account_is_polling(&w))
             || self
                 .busy_actions
                 .keys()
                 .any(|(ws_id, _)| *ws_id == workspace_id)
     }
 
-    fn is_issue_busy(&self, workspace_id: i64, iid: u64) -> bool {
-        self.busy_actions.contains_key(&(workspace_id, iid))
+    fn is_todo_busy(&self, workspace_id: i64, todo_id: u64) -> bool {
+        self.busy_actions.contains_key(&(workspace_id, todo_id))
     }
 }
 
@@ -259,11 +287,14 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
         .build();
 
     let header = gtk::HeaderBar::new();
-    let add_button = gtk::Button::with_label("+ Workspace");
+    let add_button = gtk::Button::with_label("+ Profile");
+    add_button.set_tooltip_text(Some(
+        "Connect a GitLab account inbox or add an optional project source mapping",
+    ));
     let settings_button = gtk::Button::with_label("Settings");
     settings_button.set_sensitive(false);
     let sync_button = gtk::Button::with_label("Sync");
-    sync_button.set_tooltip_text(Some("Poll the selected workspace now"));
+    sync_button.set_tooltip_text(Some("Poll the selected GitLab account inbox now"));
     sync_button.set_sensitive(false);
 
     header.pack_start(&add_button);
@@ -282,7 +313,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
 
     window.set_titlebar(Some(&header));
 
-    // Left pane: Workspace sidebar
+    // Left pane: Account / source profile sidebar
     let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     sidebar_box.set_margin_top(8);
     sidebar_box.set_margin_bottom(8);
@@ -290,7 +321,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     sidebar_box.set_margin_end(8);
     sidebar_box.set_size_request(230, -1);
 
-    let sidebar_heading = gtk::Label::new(Some("Workspaces"));
+    let sidebar_heading = gtk::Label::new(Some("Accounts & Sources"));
     sidebar_heading.set_xalign(0.0);
     sidebar_heading.add_css_class("sidebar-header");
     sidebar_box.append(&sidebar_heading);
@@ -298,8 +329,9 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     let workspace_list = gtk::ListBox::new();
     workspace_list.set_selection_mode(gtk::SelectionMode::Single);
     workspace_list.set_show_separators(true);
-    let ws_placeholder =
-        gtk::Label::new(Some("No workspaces yet.\nClick '+ Workspace' to add one."));
+    let ws_placeholder = gtk::Label::new(Some(
+        "No accounts yet.\nClick '+ Profile' to connect a GitLab account or add a project source mapping.",
+    ));
     ws_placeholder.set_wrap(true);
     ws_placeholder.add_css_class("dim-caption");
     ws_placeholder.set_margin_top(16);
@@ -314,7 +346,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
         .build();
     sidebar_box.append(&sidebar_scroll);
 
-    // Middle pane: Workspace header + isolated error banner + Inbox list
+    // Middle pane: Account inbox header + isolated error banner + Inbox list
     let inbox_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     inbox_box.set_margin_top(8);
     inbox_box.set_margin_bottom(8);
@@ -322,7 +354,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     inbox_box.set_margin_end(8);
     inbox_box.set_size_request(310, -1);
 
-    let workspace_title = gtk::Label::new(Some("Select a workspace"));
+    let workspace_title = gtk::Label::new(Some("Select an account profile"));
     workspace_title.set_xalign(0.0);
     workspace_title.set_wrap(true);
     workspace_title.add_css_class("section-title");
@@ -351,7 +383,9 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     let inbox_list = gtk::ListBox::new();
     inbox_list.set_selection_mode(gtk::SelectionMode::Single);
     inbox_list.set_show_separators(true);
-    let inbox_placeholder = gtk::Label::new(Some("No inbox events for this workspace."));
+    let inbox_placeholder = gtk::Label::new(Some(
+        "No pending account To-Dos yet (issue assignments/mentions or MR mentions).",
+    ));
     inbox_placeholder.set_wrap(true);
     inbox_placeholder.add_css_class("dim-caption");
     inbox_placeholder.set_margin_top(16);
@@ -364,7 +398,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
         .build();
     inbox_box.append(&inbox_scroll);
 
-    // Right pane: Issue detail & Draft approval
+    // Right pane: Target discussion detail & Draft approval
     let detail_outer = gtk::Box::new(gtk::Orientation::Vertical, 10);
     detail_outer.set_margin_top(10);
     detail_outer.set_margin_bottom(12);
@@ -372,7 +406,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     detail_outer.set_margin_end(12);
 
     let detail_empty = gtk::Label::new(Some(
-        "Select an issue from the Inbox to inspect details, run manual actions, or review a reply draft.",
+        "Select a To-Do item from the Inbox to inspect details, run manual actions, or review a reply draft.",
     ));
     detail_empty.set_wrap(true);
     detail_empty.set_xalign(0.0);
@@ -417,9 +451,12 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
 
     // Manual action buttons (two clean rows so narrow windows stay usable)
     let actions_row_1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let btn_read = gtk::Button::with_label("Load Issue");
+    let btn_read = gtk::Button::with_label("Load Details");
     let btn_summary = gtk::Button::with_label("Summarize (AI)");
     let btn_source = gtk::Button::with_label("Analyze Source (AI)");
+    btn_source.set_tooltip_text(Some(
+        "Run source analysis if a source profile is configured for this target's project",
+    ));
     let btn_draft = gtk::Button::with_label("Draft Reply (AI)");
     actions_row_1.append(&btn_read);
     actions_row_1.append(&btn_summary);
@@ -454,8 +491,11 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     detail_container.append(&make_section_frame("Source Analysis", &source_label));
 
     // Discussion section
-    let discussion_label = make_body_label("Issue content has not been loaded yet.");
-    detail_container.append(&make_section_frame("Issue & Discussion", &discussion_label));
+    let discussion_label = make_body_label("Target content has not been loaded yet.");
+    detail_container.append(&make_section_frame(
+        "Description & Discussion",
+        &discussion_label,
+    ));
 
     // Draft & Approval section
     let draft_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -502,7 +542,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     add_lbl.set_xalign(0.0);
     let draft_add_entry = gtk::Entry::new();
     draft_add_entry.set_hexpand(true);
-    draft_add_entry.set_placeholder_text(Some("Comma-separated existing project labels"));
+    draft_add_entry.set_placeholder_text(Some("Comma-separated existing target project labels"));
 
     let remove_lbl = gtk::Label::new(Some("Remove labels:"));
     remove_lbl.set_xalign(0.0);
@@ -686,7 +726,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
                     return;
                 }
                 state.selected_workspace = Some(ws.id);
-                state.selected_issue = None;
+                state.selected_todo = None;
                 state.current_detail = None;
                 state.detail_loading = false;
                 ws
@@ -725,17 +765,18 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
                 else {
                     return;
                 };
-                state.selected_issue = Some((ws.id, todo.iid, todo.clone()));
+                let todo_id = todo.id;
+                state.selected_todo = Some((ws.id, todo));
                 state.current_detail = None;
                 state.detail_loading = true;
-                (ws, todo.iid)
+                (ws, todo_id)
             };
             ctx.render_detail();
             ctx.load_detail_async(target.0, target.1);
         });
     }
 
-    // Wire manual issue actions
+    // Wire manual item actions
     for (button, action) in [
         (btn_read, Action::Read),
         (btn_summary, Action::Summary),
@@ -746,7 +787,7 @@ fn build_ui(gtk_app: &gtk::Application, app: App) {
     ] {
         let ctx = Rc::clone(&ctx);
         button.connect_clicked(move |_| {
-            ctx.trigger_issue_action(action);
+            ctx.trigger_item_action(action);
         });
     }
 
@@ -812,14 +853,14 @@ impl UiContext {
         });
     }
 
-    fn load_detail_async(self: &Rc<Self>, ws: Workspace, iid: u64) {
+    fn load_detail_async(self: &Rc<Self>, ws: Workspace, todo_id: u64) {
         let app = self.app.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = app.details(&ws, iid).map_err(|err| format!("{err:#}"));
+            let result = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::DetailLoaded {
                 workspace_id: ws.id,
-                iid,
+                todo_id,
                 result,
             });
         });
@@ -832,8 +873,12 @@ impl UiContext {
             state
                 .workspaces
                 .iter()
-                .filter(|ws| ws.enabled)
-                .filter(|ws| !state.polling_workspaces.contains(&ws.id))
+                .filter(|ws| {
+                    state
+                        .poll_profile(ws)
+                        .is_some_and(|leader| leader.id == ws.id)
+                })
+                .filter(|ws| !state.account_is_polling(ws))
                 .filter(|ws| {
                     force
                         || state
@@ -851,31 +896,34 @@ impl UiContext {
     }
 
     fn poll_workspace_now(self: &Rc<Self>, ws: Workspace) {
-        if !ws.enabled {
+        let leader = self.state.borrow().poll_profile(&ws).cloned();
+        let Some(leader) = leader else {
             self.state.borrow_mut().workspace_errors.insert(
                 ws.id,
-                "Workspace monitoring is paused. Enable it in Settings to sync.".to_owned(),
+                "Account monitoring is paused. Enable background sync in Settings to poll."
+                    .to_owned(),
             );
             self.render_workspace_header_and_error();
             self.render_sidebar();
             return;
-        }
+        };
         {
             let mut state = self.state.borrow_mut();
-            state.backoff_until.remove(&ws.id);
-            if state.polling_workspaces.contains(&ws.id) {
+            state.backoff_until.remove(&leader.id);
+            if state.account_is_polling(&leader) {
                 return;
             }
         }
-        self.spawn_workspace_poll(ws);
+        self.spawn_workspace_poll(leader);
     }
 
     fn spawn_workspace_poll(self: &Rc<Self>, ws: Workspace) {
         {
             let mut state = self.state.borrow_mut();
-            if !state.polling_workspaces.insert(ws.id) {
+            if state.account_is_polling(&ws) {
                 return;
             }
+            state.polling_workspaces.insert(ws.id);
         }
         self.render_busy_indicator();
         self.render_sidebar();
@@ -891,7 +939,8 @@ impl UiContext {
                         poll_error: Some(format!("{err:#}")),
                         auto_error: None,
                         inbox: None,
-                        updated_iids: Vec::new(),
+                        updated_todo_ids: Vec::new(),
+                        updated_targets: HashSet::new(),
                     });
                     return;
                 }
@@ -902,24 +951,25 @@ impl UiContext {
             let _ = tx.send(UiEvent::PollDiscovered {
                 workspace_id: ws.id,
                 workspace_name: ws.name.clone(),
-                project: ws.project,
                 new: new_events.clone(),
                 notify: poll.notify,
                 inbox: inbox_after_poll,
             });
 
-            // Run Automatic for every newly inserted event (including first-sync events without notification)
-            let mut seen_iids = HashSet::new();
-            let mut updated_iids = Vec::new();
+            // Run Automatic once per distinct target (project_id, kind, iid), routed by stored todo.id.
+            let mut updated_todo_ids = Vec::new();
+            let mut updated_targets = HashSet::new();
             let mut auto_errors = Vec::new();
-            for todo in &new_events {
-                if seen_iids.insert(todo.iid) {
-                    match app.action(&ws, todo.iid, Action::Automatic) {
-                        Ok(()) => updated_iids.push(todo.iid),
-                        Err(err) => {
-                            updated_iids.push(todo.iid);
-                            auto_errors.push(format!("Issue #{}: {err:#}", todo.iid));
-                        }
+            for todo in dedup_automatic_todos(if poll.notify { &new_events } else { &[] }) {
+                match app.action(&ws, todo.id, Action::Automatic) {
+                    Ok(()) => {
+                        updated_todo_ids.push(todo.id);
+                        updated_targets.insert(todo_target_key(todo));
+                    }
+                    Err(err) => {
+                        updated_todo_ids.push(todo.id);
+                        updated_targets.insert(todo_target_key(todo));
+                        auto_errors.push(format!("{}: {err:#}", format_todo_target(todo)));
                     }
                 }
             }
@@ -930,43 +980,49 @@ impl UiContext {
                 poll_error: None,
                 auto_error: (!auto_errors.is_empty()).then(|| auto_errors.join("\n")),
                 inbox: inbox_after_auto,
-                updated_iids,
+                updated_todo_ids,
+                updated_targets,
             });
         });
     }
 
-    fn trigger_issue_action(self: &Rc<Self>, action: Action) {
+    fn trigger_item_action(self: &Rc<Self>, action: Action) {
         let target = {
             let state = self.state.borrow();
             let Some(ws) = state.selected_workspace_cloned() else {
                 return;
             };
-            let Some((issue_ws_id, iid, _)) = state.selected_issue.as_ref() else {
+            let Some((todo_ws_id, todo)) = state.selected_todo.as_ref() else {
                 return;
             };
-            if *issue_ws_id != ws.id || state.is_issue_busy(ws.id, *iid) {
+            if *todo_ws_id != ws.id || state.is_todo_busy(ws.id, todo.id) {
                 return;
             }
             let needs_disclosure =
                 is_ai_action(action) && !state.ai_disclosed_workspaces.contains(&ws.id);
-            (ws, *iid, needs_disclosure)
+            (ws, todo.clone(), needs_disclosure)
         };
 
         if target.2 {
             self.open_ai_disclosure_dialog(target.0, target.1, action);
         } else {
-            self.spawn_issue_action(target.0, target.1, action);
+            self.spawn_item_action(target.0, target.1, action);
         }
     }
 
-    fn spawn_issue_action(self: &Rc<Self>, ws: Workspace, iid: u64, action: Action) {
-        let label = format!("{} #{iid}...", action_display_name(action));
+    fn spawn_item_action(self: &Rc<Self>, ws: Workspace, todo: Todo, action: Action) {
+        let todo_id = todo.id;
+        let label = format!(
+            "{} {}...",
+            action_display_name(action),
+            format_todo_locator(&todo)
+        );
         {
             let mut state = self.state.borrow_mut();
-            if state.is_issue_busy(ws.id, iid) {
+            if state.is_todo_busy(ws.id, todo_id) {
                 return;
             }
-            state.busy_actions.insert((ws.id, iid), label);
+            state.busy_actions.insert((ws.id, todo_id), label);
         }
         self.render_busy_indicator();
         self.render_sidebar();
@@ -976,12 +1032,12 @@ impl UiContext {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = app
-                .action(&ws, iid, action)
+                .action(&ws, todo_id, action)
                 .map_err(|err| format!("{err:#}"));
-            let detail = app.details(&ws, iid).map_err(|err| format!("{err:#}"));
-            let _ = tx.send(UiEvent::IssueActionFinished {
+            let detail = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(UiEvent::ItemActionFinished {
                 workspace_id: ws.id,
-                iid,
+                todo_id,
                 result,
                 detail,
             });
@@ -989,21 +1045,21 @@ impl UiContext {
     }
 
     fn trigger_accept_draft(self: &Rc<Self>) {
-        let (ws, iid, expected_labels) = {
+        let (ws, todo, expected_labels) = {
             let state = self.state.borrow();
             let Some(ws) = state.selected_workspace_cloned() else {
                 return;
             };
-            let Some((issue_ws_id, iid, _)) = state.selected_issue.as_ref() else {
+            let Some((todo_ws_id, todo)) = state.selected_todo.as_ref() else {
                 return;
             };
-            if *issue_ws_id != ws.id || state.is_issue_busy(ws.id, *iid) {
+            if *todo_ws_id != ws.id || state.is_todo_busy(ws.id, todo.id) {
                 return;
             }
             let Some(draft) = state.current_detail.as_ref().and_then(|d| d.draft.as_ref()) else {
                 return;
             };
-            (ws, *iid, draft.expected_labels.clone())
+            (ws, todo.clone(), draft.expected_labels.clone())
         };
 
         let buffer = self.widgets.draft_comment_view.buffer();
@@ -1019,18 +1075,22 @@ impl UiContext {
             expected_labels,
         };
 
-        self.spawn_accept_draft(ws, iid, draft);
+        self.spawn_accept_draft(ws, todo, draft);
     }
 
-    fn spawn_accept_draft(self: &Rc<Self>, ws: Workspace, iid: u64, draft: Draft) {
+    fn spawn_accept_draft(self: &Rc<Self>, ws: Workspace, todo: Todo, draft: Draft) {
+        let todo_id = todo.id;
         {
             let mut state = self.state.borrow_mut();
-            if state.is_issue_busy(ws.id, iid) {
+            if state.is_todo_busy(ws.id, todo_id) {
                 return;
             }
             state.busy_actions.insert(
-                (ws.id, iid),
-                format!("Sending approved reply for #{iid}..."),
+                (ws.id, todo_id),
+                format!(
+                    "Sending approved reply for {}...",
+                    format_todo_locator(&todo)
+                ),
             );
         }
         self.render_busy_indicator();
@@ -1041,12 +1101,12 @@ impl UiContext {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = app
-                .accept(&ws, iid, draft)
+                .accept(&ws, todo_id, draft)
                 .map_err(|err| format!("{err:#}"));
-            let detail = app.details(&ws, iid).map_err(|err| format!("{err:#}"));
+            let detail = app.details(&ws, todo_id).map_err(|err| format!("{err:#}"));
             let _ = tx.send(UiEvent::AcceptFinished {
                 workspace_id: ws.id,
-                iid,
+                todo_id,
                 result,
                 detail,
             });
@@ -1084,7 +1144,7 @@ impl UiContext {
                 Err(err) => {
                     self.widgets
                         .workspace_title
-                        .set_text("Error loading workspaces");
+                        .set_text("Error loading profiles");
                     self.widgets.error_label.set_text(&err);
                     self.widgets.error_box.set_visible(true);
                 }
@@ -1115,18 +1175,15 @@ impl UiContext {
 
             UiEvent::DetailLoaded {
                 workspace_id,
-                iid,
+                todo_id,
                 result,
             } => {
                 let matches_selection = {
                     let mut state = self.state.borrow_mut();
-                    let matches =
-                        state
-                            .selected_issue
-                            .as_ref()
-                            .is_some_and(|(ws_id, sel_iid, _)| {
-                                *ws_id == workspace_id && *sel_iid == iid
-                            });
+                    let matches = state
+                        .selected_todo
+                        .as_ref()
+                        .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id);
                     if matches {
                         state.detail_loading = false;
                         match result {
@@ -1147,22 +1204,26 @@ impl UiContext {
             UiEvent::PollDiscovered {
                 workspace_id,
                 workspace_name,
-                project,
                 new,
                 notify,
                 inbox,
             } => {
                 if notify {
                     for todo in &new {
-                        self.send_todo_notification(workspace_id, &workspace_name, project, todo);
+                        self.send_todo_notification(workspace_id, &workspace_name, todo);
                     }
                 }
                 let is_selected = {
                     let mut state = self.state.borrow_mut();
+                    let profiles = state.account_profile_ids(workspace_id);
                     if let Some(todos) = inbox {
-                        state.inboxes.insert(workspace_id, todos);
+                        for id in &profiles {
+                            state.inboxes.insert(*id, todos.clone());
+                        }
                     }
-                    state.selected_workspace == Some(workspace_id)
+                    state
+                        .selected_workspace
+                        .is_some_and(|id| profiles.contains(&id))
                 };
                 self.render_sidebar();
                 if is_selected {
@@ -1175,14 +1236,18 @@ impl UiContext {
                 poll_error,
                 auto_error,
                 inbox,
-                updated_iids,
+                updated_todo_ids,
+                updated_targets,
             } => {
                 let (is_selected, detail_to_refresh) = {
                     let mut state = self.state.borrow_mut();
                     state.polling_workspaces.remove(&workspace_id);
+                    let profiles = state.account_profile_ids(workspace_id);
 
                     if let Some(todos) = inbox {
-                        state.inboxes.insert(workspace_id, todos);
+                        for id in &profiles {
+                            state.inboxes.insert(*id, todos.clone());
+                        }
                     }
 
                     if let Some(err) = poll_error {
@@ -1209,17 +1274,19 @@ impl UiContext {
                         }
                     }
 
-                    let is_selected = state.selected_workspace == Some(workspace_id);
+                    let is_selected = state
+                        .selected_workspace
+                        .is_some_and(|id| profiles.contains(&id));
                     let refresh = if is_selected {
                         state
-                            .selected_issue
+                            .selected_todo
                             .as_ref()
-                            .filter(|(ws_id, iid, _)| {
-                                *ws_id == workspace_id && updated_iids.contains(iid)
+                            .filter(|(ws_id, sel)| {
+                                Some(*ws_id) == state.selected_workspace
+                                    && (updated_todo_ids.contains(&sel.id)
+                                        || updated_targets.contains(&todo_target_key(sel)))
                             })
-                            .and_then(|(_, iid, _)| {
-                                state.workspace_by_id(workspace_id).map(|ws| (ws, *iid))
-                            })
+                            .and_then(|(id, sel)| state.workspace_by_id(*id).map(|ws| (ws, sel.id)))
                     } else {
                         None
                     };
@@ -1232,20 +1299,20 @@ impl UiContext {
                     self.render_workspace_header_and_error();
                     self.render_inbox();
                 }
-                if let Some((ws, iid)) = detail_to_refresh {
-                    self.load_detail_async(ws, iid);
+                if let Some((ws, todo_id)) = detail_to_refresh {
+                    self.load_detail_async(ws, todo_id);
                 }
             }
 
-            UiEvent::IssueActionFinished {
+            UiEvent::ItemActionFinished {
                 workspace_id,
-                iid,
+                todo_id,
                 result,
                 detail,
             } => {
-                let (is_selected_ws, matches_issue) = {
+                let (is_selected_ws, matches_todo) = {
                     let mut state = self.state.borrow_mut();
-                    state.busy_actions.remove(&(workspace_id, iid));
+                    state.busy_actions.remove(&(workspace_id, todo_id));
                     match result {
                         Ok(()) => {
                             state.workspace_errors.remove(&workspace_id);
@@ -1254,13 +1321,10 @@ impl UiContext {
                             state.workspace_errors.insert(workspace_id, err);
                         }
                     }
-                    let matches =
-                        state
-                            .selected_issue
-                            .as_ref()
-                            .is_some_and(|(ws_id, sel_iid, _)| {
-                                *ws_id == workspace_id && *sel_iid == iid
-                            });
+                    let matches = state
+                        .selected_todo
+                        .as_ref()
+                        .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id);
                     if matches {
                         match detail {
                             Ok(loaded) => state.current_detail = loaded,
@@ -1277,20 +1341,20 @@ impl UiContext {
                 if is_selected_ws {
                     self.render_workspace_header_and_error();
                 }
-                if matches_issue {
+                if matches_todo {
                     self.render_detail();
                 }
             }
 
             UiEvent::AcceptFinished {
                 workspace_id,
-                iid,
+                todo_id,
                 result,
                 detail,
             } => {
-                let (is_selected_ws, matches_issue) = {
+                let (is_selected_ws, matches_todo) = {
                     let mut state = self.state.borrow_mut();
-                    state.busy_actions.remove(&(workspace_id, iid));
+                    state.busy_actions.remove(&(workspace_id, todo_id));
                     match result {
                         Ok(()) => {
                             state.workspace_errors.remove(&workspace_id);
@@ -1299,13 +1363,10 @@ impl UiContext {
                             state.workspace_errors.insert(workspace_id, err);
                         }
                     }
-                    let matches =
-                        state
-                            .selected_issue
-                            .as_ref()
-                            .is_some_and(|(ws_id, sel_iid, _)| {
-                                *ws_id == workspace_id && *sel_iid == iid
-                            });
+                    let matches = state
+                        .selected_todo
+                        .as_ref()
+                        .is_some_and(|(ws_id, sel)| *ws_id == workspace_id && sel.id == todo_id);
                     if matches {
                         match detail {
                             Ok(loaded) => state.current_detail = loaded,
@@ -1322,27 +1383,15 @@ impl UiContext {
                 if is_selected_ws {
                     self.render_workspace_header_and_error();
                 }
-                if matches_issue {
+                if matches_todo {
                     self.render_detail();
                 }
             }
         }
     }
 
-    fn send_todo_notification(
-        &self,
-        workspace_id: i64,
-        workspace_name: &str,
-        project: u64,
-        todo: &Todo,
-    ) {
-        let title = format!("{workspace_name} · Project #{project}");
-        let body = format!(
-            "{}: #{} {}",
-            format_todo_action(&todo.action),
-            todo.iid,
-            todo.title
-        );
+    fn send_todo_notification(&self, workspace_id: i64, workspace_name: &str, todo: &Todo) {
+        let (title, body) = format_notification(workspace_name, todo);
         let notification = gio::Notification::new(&title);
         notification.set_body(Some(&body));
         let notification_id = format!("gitbot-ws-{workspace_id}-todo-{}", todo.id);
@@ -1358,7 +1407,13 @@ impl UiContext {
             } else {
                 state.workspaces.push(saved.clone());
             }
+            let changed_ws = state.selected_workspace != Some(saved.id);
             state.selected_workspace = Some(saved.id);
+            if changed_ws {
+                state.selected_todo = None;
+                state.current_detail = None;
+                state.detail_loading = false;
+            }
             state.workspace_errors.remove(&saved.id);
             state.backoff_until.remove(&saved.id);
             state.consecutive_poll_failures.remove(&saved.id);
@@ -1372,7 +1427,7 @@ impl UiContext {
         self.render_detail();
         self.load_inbox_async(saved.clone());
         if saved.enabled {
-            self.spawn_workspace_poll(saved);
+            self.poll_workspace_now(saved);
         }
     }
 
@@ -1388,10 +1443,10 @@ impl UiContext {
                     let name = state
                         .workspace_by_id(ws_id)
                         .map(|w| w.name)
-                        .unwrap_or_else(|| format!("Workspace #{ws_id}"));
+                        .unwrap_or_else(|| format!("Profile #{ws_id}"));
                     Some(format!("Syncing {name}..."))
                 } else {
-                    Some(format!("Syncing {count} workspaces..."))
+                    Some(format!("Syncing {count} profiles..."))
                 }
             } else {
                 None
@@ -1464,9 +1519,11 @@ impl UiContext {
             vbox.append(&top);
 
             let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let proj = gtk::Label::new(Some(&format!("Project #{}", item.project)));
+            let mapping = format_project_mapping(item.project);
+            let proj = gtk::Label::new(Some(&mapping));
             proj.set_xalign(0.0);
             proj.set_hexpand(true);
+            proj.set_ellipsize(pango::EllipsizeMode::End);
             proj.add_css_class("dim-caption");
             bottom.append(&proj);
 
@@ -1504,13 +1561,20 @@ impl UiContext {
     }
 
     fn render_workspace_header_and_error(&self) {
-        let (ws, error) = {
+        let (ws, leader, error) = {
             let state = self.state.borrow();
             let ws = state.selected_workspace_cloned();
+            let leader = ws.as_ref().and_then(|w| state.poll_profile(w)).cloned();
             let error = ws
                 .as_ref()
-                .and_then(|w| state.workspace_errors.get(&w.id).cloned());
-            (ws, error)
+                .and_then(|w| state.workspace_errors.get(&w.id))
+                .or_else(|| {
+                    leader
+                        .as_ref()
+                        .and_then(|w| state.workspace_errors.get(&w.id))
+                })
+                .cloned();
+            (ws, leader, error)
         };
 
         if let Some(ws) = ws {
@@ -1518,17 +1582,21 @@ impl UiContext {
             self.widgets.sync_button.set_sensitive(true);
             self.widgets
                 .workspace_title
-                .set_text(&format!("{} (Project #{})", ws.name, ws.project));
-            let state_text = if ws.enabled { "Monitoring" } else { "Paused" };
-            let auto_summary = format_auto_flags(&ws);
+                .set_text(&format_workspace_heading(&ws));
+            let state_text = leader.as_ref().map_or_else(
+                || "Paused".into(),
+                |w| format!("Monitoring via {} · Auto: {}", w.name, format_auto_flags(w)),
+            );
             self.widgets.workspace_meta.set_text(&format!(
-                "{} · {} · Auto: {}",
-                ws.base, state_text, auto_summary
+                "{} · {}\nAccount-wide inbox (issues & MR mentions). Profiles on the same account share this inbox without duplicate alerts.",
+                ws.base, state_text
             ));
         } else {
             self.widgets.settings_button.set_sensitive(false);
             self.widgets.sync_button.set_sensitive(false);
-            self.widgets.workspace_title.set_text("Select a workspace");
+            self.widgets
+                .workspace_title
+                .set_text("Select an account profile");
             self.widgets.workspace_meta.set_text("");
         }
 
@@ -1548,7 +1616,7 @@ impl UiContext {
                 .selected_workspace
                 .and_then(|id| state.inboxes.get(&id).cloned())
                 .unwrap_or_default();
-            let selected_todo_id = state.selected_issue.as_ref().map(|(_, _, todo)| todo.id);
+            let selected_todo_id = state.selected_todo.as_ref().map(|(_, todo)| todo.id);
             (todos, selected_todo_id)
         };
 
@@ -1565,12 +1633,13 @@ impl UiContext {
 
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let badge = gtk::Label::new(Some(&format!(
-                "{} · #{}",
+                "{} · {}",
                 format_todo_action(&todo.action),
-                todo.iid
+                todo.kind.display()
             )));
             badge.set_xalign(0.0);
             badge.set_hexpand(true);
+            badge.set_ellipsize(pango::EllipsizeMode::End);
             badge.add_css_class("badge-action");
             top.append(&badge);
 
@@ -1578,6 +1647,12 @@ impl UiContext {
             ts.add_css_class("dim-caption");
             top.append(&ts);
             vbox.append(&top);
+
+            let target = gtk::Label::new(Some(&format_todo_locator(&todo)));
+            target.set_xalign(0.0);
+            target.set_ellipsize(pango::EllipsizeMode::End);
+            target.add_css_class("dim-caption");
+            vbox.append(&target);
 
             let title = gtk::Label::new(Some(&todo.title));
             title.set_xalign(0.0);
@@ -1601,21 +1676,21 @@ impl UiContext {
     }
 
     fn render_detail(&self) {
-        let (selected, detail, loading, issue_busy) = {
+        let (selected, detail, loading, todo_busy) = {
             let state = self.state.borrow();
-            let selected = state.selected_issue.clone();
-            let issue_busy = selected
+            let selected = state.selected_todo.clone();
+            let todo_busy = selected
                 .as_ref()
-                .is_some_and(|(ws_id, iid, _)| state.is_issue_busy(*ws_id, *iid));
+                .is_some_and(|(ws_id, todo)| state.is_todo_busy(*ws_id, todo.id));
             (
                 selected,
                 state.current_detail.clone(),
                 state.detail_loading,
-                issue_busy,
+                todo_busy,
             )
         };
 
-        let Some((_, iid, todo)) = selected else {
+        let Some((_, todo)) = selected else {
             self.widgets.detail_empty.set_visible(true);
             self.widgets.detail_container.set_visible(false);
             return;
@@ -1624,7 +1699,7 @@ impl UiContext {
         self.widgets.detail_empty.set_visible(false);
         self.widgets.detail_container.set_visible(true);
 
-        let can_act = !loading && !issue_busy;
+        let can_act = !loading && !todo_busy;
         self.widgets.btn_read.set_sensitive(can_act);
         self.widgets.btn_summary.set_sensitive(can_act);
         self.widgets.btn_source.set_sensitive(can_act);
@@ -1633,10 +1708,12 @@ impl UiContext {
             .btn_export
             .set_sensitive(can_act && detail.is_some());
 
+        let target_label = format_todo_target(&todo);
+
         if loading {
             self.widgets
                 .issue_title
-                .set_text(&format!("#{iid} — {} (Loading...)", todo.title));
+                .set_text(&format!("{target_label} — {} (Loading...)", todo.title));
             self.widgets.issue_link.set_visible(false);
             self.widgets.issue_labels.set_text("");
             self.widgets.status_box.set_visible(false);
@@ -1648,7 +1725,7 @@ impl UiContext {
         if let Some(detail) = detail {
             self.widgets
                 .issue_title
-                .set_text(&format!("#{iid} — {}", detail.issue.title));
+                .set_text(&format!("{target_label} — {}", detail.issue.title));
 
             if detail.issue.web_url.is_empty() {
                 self.widgets.issue_link.set_visible(false);
@@ -1705,9 +1782,9 @@ impl UiContext {
             }
 
             if detail.source.is_empty() {
-                self.widgets
-                    .source_label
-                    .set_text("No source analysis yet. Click 'Analyze Source (AI)' to run.");
+                self.widgets.source_label.set_text(
+                    "No source analysis yet. Click 'Analyze Source (AI)' to run (requires a mapped source for this project).",
+                );
             } else {
                 self.widgets.source_label.set_text(&detail.source);
             }
@@ -1772,11 +1849,11 @@ impl UiContext {
         } else {
             self.widgets
                 .issue_title
-                .set_text(&format!("#{iid} — {}", todo.title));
+                .set_text(&format!("{target_label} — {}", todo.title));
             self.widgets.issue_link.set_visible(false);
             self.widgets
                 .issue_labels
-                .set_text("Issue content not loaded yet.");
+                .set_text("Target details not loaded yet.");
             self.widgets.status_box.set_visible(false);
             self.widgets.btn_retry_labels.set_sensitive(false);
             self.widgets
@@ -1784,15 +1861,15 @@ impl UiContext {
                 .remove_css_class("suggested-action");
             self.widgets
                 .export_path_label
-                .set_text("Markdown export: load the issue first.");
+                .set_text("Markdown export: load details first.");
             self.widgets
                 .summary_label
                 .set_text("Not run yet. Click 'Summarize (AI)' to fetch and summarize.");
             self.widgets.source_label.set_text(
-                "Not run yet. Click 'Analyze Source (AI)' to analyze against the workspace remote.",
+                "Not run yet. Click 'Analyze Source (AI)' to analyze against a mapped source repository for this project.",
             );
             self.widgets.discussion_label.set_text(
-                "Only To-Do metadata is stored locally. Click 'Load Issue' to fetch the issue description and discussion.",
+                "Only To-Do metadata is stored locally. Click 'Load Details' to fetch the target description and discussion.",
             );
             self.widgets.draft_comment_view.buffer().set_text("");
             self.widgets
@@ -1811,7 +1888,7 @@ impl UiContext {
         }
     }
 
-    fn open_ai_disclosure_dialog(self: &Rc<Self>, ws: Workspace, iid: u64, action: Action) {
+    fn open_ai_disclosure_dialog(self: &Rc<Self>, ws: Workspace, todo: Todo, action: Action) {
         let dialog = gtk::Window::builder()
             .title("AI Data Disclosure")
             .transient_for(&self.window)
@@ -1840,22 +1917,22 @@ impl UiContext {
             ws.model.trim()
         };
         let extra = if matches!(action, Action::Source) {
-            format!(
-                "Selected read-only source snippets from branch '{}' will also be included.",
-                ws.branch
-            )
+            "Selected read-only source snippets from the matched project's configured repository and branch (if mapped) will also be included."
         } else {
-            "No repository source code is fetched or sent for this step.".to_owned()
+            "No repository source code is fetched or sent for this step."
         };
 
         let notice_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         notice_box.add_css_class("disclosure-banner");
         let body = gtk::Label::new(Some(&format!(
-            "Workspace: {}\nOpenCode endpoint: {}\nConfigured model: {}\n\n\
+            "Profile: {}\nTarget: {}\nOpenCode endpoint: {}\nConfigured model: {}\n\n\
              Although OpenCode runs locally on loopback, your configured model provider may be remote. \
-             Issue text and discussion notes may be transmitted to that provider. {extra}\n\n\
+             Target descriptions and discussion notes may be transmitted to that provider. {extra}\n\n\
              GitLab tokens are never sent to OpenCode, and the agent runs read-only without shell, file-write, or GitLab write access.",
-            ws.name, ws.endpoint, model_display
+            ws.name,
+            format_todo_target(&todo),
+            ws.endpoint,
+            model_display
         )));
         body.set_xalign(0.0);
         body.set_wrap(true);
@@ -1883,7 +1960,7 @@ impl UiContext {
             confirm_btn.connect_clicked(move |_| {
                 ctx.state.borrow_mut().ai_disclosed_workspaces.insert(ws.id);
                 dialog.close();
-                ctx.spawn_issue_action(ws.clone(), iid, action);
+                ctx.spawn_item_action(ws.clone(), todo.clone(), action);
             });
         }
 
@@ -1895,14 +1972,14 @@ impl UiContext {
         let initial_had_ai = initial.auto_summary || initial.auto_source || initial.auto_draft;
         let dialog = gtk::Window::builder()
             .title(if is_new {
-                "New Workspace"
+                "New Account / Source Profile"
             } else {
-                "Workspace Settings"
+                "Account / Source Settings"
             })
             .transient_for(&self.window)
             .modal(true)
-            .default_width(560)
-            .default_height(660)
+            .default_width(580)
+            .default_height(680)
             .build();
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -1911,26 +1988,43 @@ impl UiContext {
         root.set_margin_start(14);
         root.set_margin_end(14);
 
+        let intro = gtk::Label::new(Some(
+            "Monitors all pending To-Dos for the GitLab account (issue assignments/mentions and MR mentions across all projects). \
+             Project ID, source remote, and branch are optional and only map a repository for Source Analysis. \
+             Multiple profiles for the same account share one Inbox without duplicate desktop alerts.",
+        ));
+        intro.set_xalign(0.0);
+        intro.set_wrap(true);
+        intro.add_css_class("dim-caption");
+        root.append(&intro);
+
         let form = gtk::Grid::new();
         form.set_row_spacing(8);
         form.set_column_spacing(10);
 
-        let name_entry = make_entry(&initial.name, "e.g. Backend API");
+        let name_entry = make_entry(&initial.name, "e.g. Work GitLab or Backend Source");
         let base_entry = make_entry(&initial.base, "https://gitlab.com");
         let project_text = if initial.project == 0 {
             String::new()
         } else {
             initial.project.to_string()
         };
-        let project_entry = make_entry(&project_text, "Numeric GitLab project ID");
+        let project_entry = make_entry(
+            &project_text,
+            if is_new {
+                "Optional: numeric project ID for source mapping (blank = account only)"
+            } else {
+                "No project mapped (account inbox only)"
+            },
+        );
         if !is_new {
             base_entry.set_sensitive(false);
             base_entry.set_tooltip_text(Some(
-                "GitLab instance is fixed once created; create another workspace for a different project.",
+                "GitLab instance is fixed once created; add another profile for a different instance.",
             ));
             project_entry.set_sensitive(false);
             project_entry.set_tooltip_text(Some(
-                "Project ID is fixed once created; create another workspace for a different project.",
+                "Project mapping ID is fixed once created; add another profile on the same account to map another project.",
             ));
         }
 
@@ -1949,9 +2043,25 @@ impl UiContext {
 
         let remote_entry = make_entry(
             &initial.remote,
-            "Optional: Git remote URL or local repo path for source analysis",
+            "Optional: Git remote URL or local repo path (requires Project ID)",
         );
-        let branch_entry = make_entry(&initial.branch, "main");
+        let initial_branch_text = if is_new && initial.project == 0 && initial.remote.is_empty() {
+            ""
+        } else {
+            initial.branch.as_str()
+        };
+        let branch_entry = make_entry(
+            initial_branch_text,
+            "Optional: branch name when source remote is set (default: main)",
+        );
+        if !is_new && initial.project == 0 && initial.remote.is_empty() {
+            let tip = "Account-only profile has no Project ID. Add another profile with a Project ID to map a source repository.";
+            remote_entry.set_sensitive(false);
+            remote_entry.set_tooltip_text(Some(tip));
+            branch_entry.set_sensitive(false);
+            branch_entry.set_tooltip_text(Some(tip));
+        }
+
         let export_entry = make_entry(
             &initial.export_dir,
             "Optional: absolute directory path (default: local app data)",
@@ -1962,11 +2072,11 @@ impl UiContext {
         let rows: [(&str, gtk::Widget); 10] = [
             ("Display name:", name_entry.clone().upcast()),
             ("GitLab URL:", base_entry.clone().upcast()),
-            ("Project ID:", project_entry.clone().upcast()),
+            ("Project ID (optional):", project_entry.clone().upcast()),
             ("GitLab token:", token_entry.clone().upcast()),
             ("Background sync:", enabled_switch.clone().upcast()),
-            ("Source remote:", remote_entry.clone().upcast()),
-            ("Remote branch:", branch_entry.clone().upcast()),
+            ("Source remote (optional):", remote_entry.clone().upcast()),
+            ("Remote branch (optional):", branch_entry.clone().upcast()),
             ("Export directory:", export_entry.clone().upcast()),
             ("OpenCode endpoint:", endpoint_entry.clone().upcast()),
             ("OpenCode model:", model_entry.clone().upcast()),
@@ -1982,7 +2092,7 @@ impl UiContext {
         root.append(&form);
 
         let auto_frame = gtk::Frame::new(Some(
-            "Automatic Steps (default off; apply to future events)",
+            "Account automation (account-only profile takes priority)",
         ));
         let auto_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         auto_box.set_margin_top(8);
@@ -1990,12 +2100,13 @@ impl UiContext {
         auto_box.set_margin_start(8);
         auto_box.set_margin_end(8);
 
-        let auto_read = gtk::CheckButton::with_label("Auto-load issue content");
+        let auto_read = gtk::CheckButton::with_label("Auto-load target details");
         auto_read.set_active(initial.auto_read);
-        let auto_summary = gtk::CheckButton::with_label("Auto-summarize issue (AI / OpenCode)");
+        let auto_summary = gtk::CheckButton::with_label("Auto-summarize target (AI / OpenCode)");
         auto_summary.set_active(initial.auto_summary);
-        let auto_source =
-            gtk::CheckButton::with_label("Auto-analyze source snapshot (AI / OpenCode)");
+        let auto_source = gtk::CheckButton::with_label(
+            "Auto-analyze mapped source snapshot (AI / OpenCode; skipped if project has no mapped source)",
+        );
         auto_source.set_active(initial.auto_source);
         let auto_draft = gtk::CheckButton::with_label(
             "Auto-draft local reply (AI / OpenCode; never auto-sends)",
@@ -2014,14 +2125,13 @@ impl UiContext {
         disclosure_box.add_css_class("disclosure-banner");
         let disclosure_text = gtk::Label::new(Some(
             "AI Data Disclosure: Local OpenCode may connect to a remote model provider. \
-             When AI automation is enabled, issue descriptions, discussion comments, and (if Source Analysis is enabled) \
-             bounded read-only source snippets may be sent to the configured provider. GitLab tokens are never sent to OpenCode.",
+             When AI automation is enabled, descriptions and comments from any project in this account inbox, plus bounded read-only source snippets for mapped projects, may be sent to the configured provider. GitLab tokens are never sent to OpenCode.",
         ));
         disclosure_text.set_xalign(0.0);
         disclosure_text.set_wrap(true);
         let disclosure_check =
             gtk::CheckButton::with_label("I understand and acknowledge this AI data disclosure");
-        disclosure_check.set_active(initial_had_ai);
+        disclosure_check.set_active(initial_had_ai && initial.global_ai_opt_in);
         disclosure_box.append(&disclosure_text);
         disclosure_box.append(&disclosure_check);
         disclosure_box.set_visible(initial_had_ai);
@@ -2097,6 +2207,8 @@ impl UiContext {
                 let base = base_entry.text().trim().to_owned();
                 let project_raw = project_entry.text().trim().to_owned();
                 let token_raw = token_entry.text().to_string();
+                let remote = remote_entry.text().trim().to_owned();
+                let branch_raw = branch_entry.text().trim().to_owned();
 
                 if name.is_empty() {
                     show_dialog_error(&dialog_error, "Display name is required.");
@@ -2106,18 +2218,24 @@ impl UiContext {
                     show_dialog_error(&dialog_error, "GitLab instance URL is required.");
                     return;
                 }
-                let Ok(project) = project_raw.parse::<u64>() else {
-                    show_dialog_error(&dialog_error, "Project ID must be a valid positive number.");
-                    return;
+                let project = match parse_optional_project_id(&project_raw) {
+                    Ok(project) => project,
+                    Err(msg) => {
+                        show_dialog_error(&dialog_error, msg);
+                        return;
+                    }
                 };
-                if project == 0 {
-                    show_dialog_error(&dialog_error, "Project ID must be greater than 0.");
+                if project == 0 && !remote.is_empty() {
+                    show_dialog_error(
+                        &dialog_error,
+                        "A source remote requires a Project ID. Leave Source remote blank for an account-only profile, or enter a numeric Project ID.",
+                    );
                     return;
                 }
                 if workspace_id == 0 && token_raw.trim().is_empty() {
                     show_dialog_error(
                         &dialog_error,
-                        "A GitLab personal access token is required to create a workspace.",
+                        "A GitLab personal access token is required to add an account profile.",
                     );
                     return;
                 }
@@ -2132,23 +2250,21 @@ impl UiContext {
                     return;
                 }
 
-                let branch_raw = branch_entry.text().trim().to_owned();
+                let branch = resolve_branch(&remote, &branch_raw);
                 let workspace = Workspace {
                     id: workspace_id,
                     name,
                     base,
                     project,
+                    account_id: 0,
                     enabled: enabled_switch.is_active(),
                     auto_read: auto_read.is_active(),
                     auto_summary: auto_summary.is_active(),
                     auto_source: auto_source.is_active(),
                     auto_draft: auto_draft.is_active(),
-                    remote: remote_entry.text().trim().to_owned(),
-                    branch: if branch_raw.is_empty() {
-                        "main".to_owned()
-                    } else {
-                        branch_raw
-                    },
+                    global_ai_opt_in: any_ai && disclosure_check.is_active(),
+                    remote,
+                    branch,
                     export_dir: export_entry.text().trim().to_owned(),
                     endpoint: endpoint_entry.text().trim().to_owned(),
                     model: model_entry.text().trim().to_owned(),
@@ -2201,7 +2317,7 @@ impl UiContext {
                             cancel_btn_c.set_sensitive(true);
                             show_dialog_error(
                                 &error_lbl_c,
-                                "Workspace save worker terminated unexpectedly.",
+                                "Profile save worker terminated unexpectedly.",
                             );
                             glib::ControlFlow::Break
                         }
@@ -2258,12 +2374,73 @@ fn is_ai_action(action: Action) -> bool {
 fn action_display_name(action: Action) -> &'static str {
     match action {
         Action::Automatic => "Auto processing",
-        Action::Read => "Loading issue",
+        Action::Read => "Loading discussion",
         Action::Summary => "Summarizing",
         Action::Source => "Analyzing source",
         Action::Draft => "Drafting reply",
         Action::Export => "Exporting Markdown",
         Action::RetryLabels => "Retrying labels",
+    }
+}
+
+fn todo_target_key(todo: &Todo) -> (u64, ResourceKind, u64) {
+    (todo.project_id, todo.kind, todo.iid)
+}
+
+fn dedup_automatic_todos(todos: &[Todo]) -> impl Iterator<Item = &Todo> {
+    let mut seen = HashSet::new();
+    todos
+        .iter()
+        .filter(move |todo| seen.insert(todo_target_key(todo)))
+}
+
+fn format_todo_locator(todo: &Todo) -> String {
+    let prefix = match todo.kind {
+        ResourceKind::Issue => '#',
+        ResourceKind::MergeRequest => '!',
+    };
+    format!("Project {} · {prefix}{}", todo.project_id, todo.iid)
+}
+
+fn format_todo_target(todo: &Todo) -> String {
+    format!("{} ({})", format_todo_locator(todo), todo.kind.display())
+}
+
+fn format_notification(workspace_name: &str, todo: &Todo) -> (String, String) {
+    (
+        format!("{} · {}", workspace_name, format_todo_target(todo)),
+        format!("{}: {}", format_todo_action(&todo.action), todo.title),
+    )
+}
+
+fn format_project_mapping(project: u64) -> String {
+    if project == 0 {
+        "Account only".into()
+    } else {
+        format!("Source project {project}")
+    }
+}
+
+fn format_workspace_heading(ws: &Workspace) -> String {
+    format!("{} · Account Inbox", ws.name)
+}
+
+fn parse_optional_project_id(text: &str) -> Result<u64, &'static str> {
+    if text.trim().is_empty() {
+        return Ok(0);
+    }
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|id| (1..=i64::MAX as u64).contains(id))
+        .ok_or("Enter a positive numeric Project ID or leave it blank.")
+}
+
+fn resolve_branch(remote: &str, branch: &str) -> String {
+    if !remote.is_empty() && branch.trim().is_empty() {
+        "main".into()
+    } else {
+        branch.trim().into()
     }
 }
 
@@ -2281,13 +2458,13 @@ fn format_auto_flags(ws: &Workspace) -> String {
     if ws.auto_read {
         flags.push("Read");
     }
-    if ws.auto_summary {
+    if ws.global_ai_opt_in && ws.auto_summary {
         flags.push("Summary");
     }
-    if ws.auto_source {
+    if ws.global_ai_opt_in && ws.auto_source {
         flags.push("Source");
     }
-    if ws.auto_draft {
+    if ws.global_ai_opt_in && ws.auto_draft {
         flags.push("Draft");
     }
     if flags.is_empty() {
@@ -2355,6 +2532,92 @@ fn compute_backoff(failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_share_one_poller_per_instance_and_account() {
+        let profile = Workspace {
+            id: 1,
+            account_id: 7,
+            project: 42,
+            ..Workspace::default()
+        };
+        let connection = Workspace {
+            id: 2,
+            project: 0,
+            ..profile.clone()
+        };
+        let other_user = Workspace {
+            id: 3,
+            account_id: 8,
+            ..connection.clone()
+        };
+        let other_instance = Workspace {
+            id: 4,
+            base: "https://gitlab.example.test".into(),
+            ..connection.clone()
+        };
+        let mut state = AppState {
+            workspaces: vec![
+                profile.clone(),
+                connection,
+                other_user.clone(),
+                other_instance.clone(),
+            ],
+            ..AppState::default()
+        };
+        assert_eq!(state.poll_profile(&profile).unwrap().id, 2);
+        assert_eq!(state.account_profile_ids(1), vec![1, 2]);
+        assert_eq!(state.poll_profile(&other_user).unwrap().id, 3);
+        assert_eq!(state.poll_profile(&other_instance).unwrap().id, 4);
+        state.polling_workspaces.insert(2);
+        assert!(state.account_is_polling(&profile));
+        assert!(!state.account_is_polling(&other_user));
+        state.workspaces[1].enabled = false;
+        assert_eq!(state.poll_profile(&profile).unwrap().id, 1);
+    }
+
+    #[test]
+    fn displays_and_deduplicates_targets_by_project_kind_and_iid() {
+        let mr = Todo {
+            id: 10,
+            project_id: 99,
+            kind: ResourceKind::MergeRequest,
+            iid: 4,
+            title: "Review".into(),
+            action: "mentioned".into(),
+            created_at: String::new(),
+        };
+        let feed = [
+            mr.clone(),
+            Todo {
+                id: 11,
+                ..mr.clone()
+            },
+            Todo {
+                id: 12,
+                kind: ResourceKind::Issue,
+                ..mr.clone()
+            },
+            Todo {
+                id: 13,
+                project_id: 100,
+                ..mr.clone()
+            },
+        ];
+        assert_eq!(
+            dedup_automatic_todos(&feed)
+                .map(|todo| todo.id)
+                .collect::<Vec<_>>(),
+            vec![10, 12, 13]
+        );
+        assert!(
+            format_notification("Account", &mr)
+                .0
+                .contains("Project 99 · !4")
+        );
+        assert_eq!(parse_optional_project_id("  "), Ok(0));
+        assert!(parse_optional_project_id("0").is_err());
+    }
 
     #[test]
     fn parses_labels_and_mentions() {

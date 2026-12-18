@@ -1,6 +1,6 @@
 use crate::{
     analysis,
-    gitlab::{CommentRejected, GitLab, Issue, Todo},
+    gitlab::{CommentRejected, GitLab, Issue, ResourceKind, Todo},
     store::{Delivery, Detail, Draft, Store, Workspace},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -9,6 +9,7 @@ use regex::Regex;
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -23,6 +24,23 @@ pub struct App {
 pub struct Poll {
     pub new: Vec<Todo>,
     pub notify: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    project: u64,
+    kind: ResourceKind,
+    iid: u64,
+}
+
+impl From<Todo> for Target {
+    fn from(todo: Todo) -> Self {
+        Self {
+            project: todo.project_id,
+            kind: todo.kind,
+            iid: todo.iid,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,10 +78,12 @@ impl App {
         workspace.base = workspace.base.trim().trim_end_matches('/').into();
         workspace.name = workspace.name.trim().into();
         ensure!(
-            workspace.project > 0
-                && workspace.project <= i64::MAX as u64
-                && !workspace.name.is_empty(),
-            "Enter a workspace name and valid numeric GitLab project ID"
+            workspace.project <= i64::MAX as u64 && !workspace.name.is_empty(),
+            "Enter a workspace name and a valid project ID, or leave project blank"
+        );
+        ensure!(
+            workspace.project != 0 || workspace.remote.is_empty(),
+            "A source remote requires a project ID"
         );
         if !workspace.export_dir.is_empty() {
             ensure!(
@@ -126,27 +146,41 @@ impl App {
     }
 
     fn ingest(&self, workspace: &Workspace, todos: Vec<Todo>) -> Result<Poll> {
-        let (new, notify) = self.store.discover(
-            workspace.id,
-            todos
-                .into_iter()
-                .filter(|todo| {
-                    todo.project_id == workspace.project
-                        && matches!(
-                            todo.action.as_str(),
-                            "assigned" | "mentioned" | "directly_addressed"
-                        )
-                })
-                .collect(),
-        )?;
+        let (new, notify) = self.store.discover(workspace.id, todos)?;
         Ok(Poll { new, notify })
     }
 
-    pub fn details(&self, workspace: &Workspace, iid: u64) -> Result<Option<Detail>> {
-        self.store.details(workspace.id, iid)
+    fn target(&self, workspace: &Workspace, event_id: u64) -> Result<Target> {
+        Ok(self.store.event(workspace.id, event_id)?.into())
     }
 
-    fn lock_issue(&self, workspace: &Workspace, iid: u64) -> Result<File> {
+    pub fn details(&self, workspace: &Workspace, event_id: u64) -> Result<Option<Detail>> {
+        self.target_detail(workspace, self.target(workspace, event_id)?)
+    }
+
+    fn target_detail(&self, workspace: &Workspace, target: Target) -> Result<Option<Detail>> {
+        self.store
+            .target_detail(workspace.id, target.project, target.kind, target.iid)
+    }
+
+    fn record(&self, workspace: &Workspace, target: Target, detail: &Detail) -> Result<()> {
+        self.store.record_target(
+            workspace.id,
+            target.project,
+            target.kind,
+            target.iid,
+            detail,
+        )
+    }
+
+    fn account_namespace(&self, workspace: &Workspace) -> Result<String> {
+        let (base, _, account) = self.store.identity(workspace.id)?;
+        let mut hash = DefaultHasher::new();
+        base.hash(&mut hash);
+        Ok(format!("account-{:016x}-{account}", hash.finish()))
+    }
+
+    fn lock_job(&self, key: &str) -> Result<File> {
         let lock_dir = self.root.join("locks");
         fs::create_dir_all(&lock_dir)?;
         let lock = OpenOptions::new()
@@ -155,68 +189,104 @@ impl App {
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(lock_dir.join(format!("{}-{iid}", workspace.id)))?;
+            .open(lock_dir.join(key))?;
         lock.try_lock()
-            .context("This issue already has a job running")?;
+            .context("This item already has a job running")?;
         Ok(lock)
     }
 
-    pub fn action(&self, workspace: &Workspace, iid: u64, kind: Action) -> Result<()> {
+    fn lock_target(&self, workspace: &Workspace, target: Target) -> Result<File> {
+        self.lock_job(&format!(
+            "{}-{}-{}-{}",
+            self.account_namespace(workspace)?,
+            target.project,
+            target.kind.api_segment(),
+            target.iid
+        ))
+    }
+
+    pub fn action(&self, workspace: &Workspace, event_id: u64, kind: Action) -> Result<()> {
+        let target = self.target(workspace, event_id)?;
         let automatic = matches!(kind, Action::Automatic);
-        let summary = matches!(kind, Action::Summary) || (automatic && workspace.auto_summary);
-        let source = matches!(kind, Action::Source) || (automatic && workspace.auto_source);
-        let draft = matches!(kind, Action::Draft) || (automatic && workspace.auto_draft);
-        if automatic && !(workspace.auto_read || summary || source || draft) {
+        let account_profile;
+        let settings = if automatic {
+            account_profile = self.store.automation_profile(workspace.id)?;
+            let Some(settings) = account_profile.as_ref() else {
+                return Ok(());
+            };
+            settings
+        } else {
+            workspace
+        };
+        let auto_ai = automatic && settings.global_ai_opt_in;
+        let summary = matches!(kind, Action::Summary) || (auto_ai && settings.auto_summary);
+        let source_profile = if matches!(kind, Action::Source) || (auto_ai && settings.auto_source)
+        {
+            self.store.source_profile(workspace.id, target.project)?
+        } else {
+            None
+        };
+        if matches!(kind, Action::Source) {
+            ensure!(
+                source_profile.is_some(),
+                "No source remote and branch configured for project {}",
+                target.project
+            );
+        }
+        let draft = matches!(kind, Action::Draft) || (auto_ai && settings.auto_draft);
+        if automatic && !(settings.auto_read || summary || source_profile.is_some() || draft) {
             return Ok(());
         }
-        let _lock = self.lock_issue(workspace, iid)?;
+        let _lock = self.lock_target(workspace, target)?;
         if matches!(kind, Action::RetryLabels) {
             let git = self.client(workspace)?;
-            return self.retry_labels(workspace, iid, &git);
+            return self.retry_labels(workspace, target, &git);
         }
         if matches!(kind, Action::Export) {
             let mut detail = self
-                .details(workspace, iid)?
-                .context("Read the issue first")?;
-            return self.finish(workspace, iid, &mut detail);
+                .target_detail(workspace, target)?
+                .context("Read the item first")?;
+            return self.finish(workspace, target, &mut detail);
         }
 
         let git = self.client(workspace)?;
-        let issue = git.issue(workspace.project, iid)?;
-        verify_issue(&issue, workspace.project, iid)?;
-        let notes = git.notes(workspace.project, iid)?;
-        let mut detail = self.details(workspace, iid)?.unwrap_or_else(|| Detail {
-            issue: issue.clone(),
-            notes: Vec::new(),
-            summary: String::new(),
-            source: String::new(),
-            draft: None,
-            export_path: String::new(),
-            status: String::new(),
-            delivery: Delivery::Ready,
-        });
+        let issue = git.target(target.kind, target.project, target.iid)?;
+        verify_target(&issue, target)?;
+        let notes = git.target_notes(target.kind, target.project, target.iid)?;
+        let mut detail = self
+            .target_detail(workspace, target)?
+            .unwrap_or_else(|| Detail {
+                issue: issue.clone(),
+                notes: Vec::new(),
+                summary: String::new(),
+                source: String::new(),
+                draft: None,
+                export_path: String::new(),
+                status: String::new(),
+                delivery: Delivery::Ready,
+            });
         detail.issue = issue;
         detail.notes = notes;
         if detail.delivery == Delivery::Ready {
             detail.status.clear();
         }
-        self.store.record(workspace.id, iid, &detail)?;
+        self.record(workspace, target, &detail)?;
 
-        if summary || source || draft {
+        if summary || source_profile.is_some() || draft {
             let input = issue_context(&detail);
             if summary {
                 detail.summary = result_text(generate(
-                    workspace,
+                    settings,
                     "Summarize the request, observed behavior, expected behavior and open questions. Do not invent details.",
                     &input,
                 ));
             }
-            if source {
-                detail.source = result_text(self.analyze_source(workspace, &input));
+            if let Some(profile) = source_profile {
+                detail.source = result_text(self.analyze_source(settings, &profile, &input));
             }
             if draft && matches!(detail.delivery, Delivery::Ready | Delivery::Done) {
                 detail.draft = None;
-                match self.prepare_draft(workspace, &git, &detail, &input) {
+                match self.prepare_draft(settings, target.project, &git, &detail, &input) {
                     Ok(next) => {
                         detail.draft = Some(next);
                         detail.delivery = Delivery::Ready;
@@ -226,33 +296,38 @@ impl App {
                 }
             }
         }
-        self.finish(workspace, iid, &mut detail)
+        self.finish(settings, target, &mut detail)
     }
 
-    fn analyze_source(&self, workspace: &Workspace, issue: &str) -> Result<String> {
+    fn analyze_source(
+        &self,
+        connection: &Workspace,
+        profile: &Workspace,
+        issue: &str,
+    ) -> Result<String> {
         ensure!(
-            !workspace.remote.trim().is_empty(),
+            !profile.remote.trim().is_empty(),
             "Configure a source remote first"
         );
         ensure!(
-            !workspace.model.trim().is_empty(),
+            !connection.model.trim().is_empty(),
             "Configure an OpenCode model first"
         );
-        let directory = self.root.join(format!("source-{}", workspace.id));
+        let directory = self.root.join(format!("source-{}", profile.id));
         fs::create_dir_all(&directory)?;
         // A single cache ref is shared by all issues in a workspace.
-        let cache_lock = self.lock_issue(workspace, 0)?;
-        let snapshot = analysis::snapshot(&directory, &workspace.remote, &workspace.branch, issue)?;
+        let cache_lock = self.lock_job(&format!("source-{}", profile.id))?;
+        let snapshot = analysis::snapshot(&directory, &profile.remote, &profile.branch, issue)?;
         drop(cache_lock);
         let input = serde_json::json!({"issue": issue, "source": snapshot.context});
         let findings = generate(
-            workspace,
+            connection,
             "Triage the issue against these bounded snippets. Separate evidence (cite exact file and line supplied) from hypotheses and missing information. If evidence is insufficient, say the cause is not established. Do not produce exploit instructions or patches.",
             &input.to_string(),
         );
         Ok(format!(
             "Branch: `{}`\nCommit: `{}`\n\n{}",
-            workspace.branch,
+            profile.branch,
             snapshot.sha,
             result_text(findings)
         ))
@@ -261,11 +336,12 @@ impl App {
     fn prepare_draft(
         &self,
         workspace: &Workspace,
+        project: u64,
         git: &GitLab,
         detail: &Detail,
         context: &str,
     ) -> Result<Draft> {
-        let project_labels = git.labels(workspace.project)?;
+        let project_labels = git.labels(project)?;
         let users = known_users(detail);
         let input = serde_json::json!({"issue": context, "mentionable_users": users,
             "project_labels": project_labels, "current_labels": detail.issue.labels});
@@ -307,22 +383,23 @@ impl App {
         Ok(draft)
     }
 
-    pub fn accept(&self, workspace: &Workspace, iid: u64, draft: Draft) -> Result<()> {
-        let _lock = self.lock_issue(workspace, iid)?;
+    pub fn accept(&self, workspace: &Workspace, event_id: u64, draft: Draft) -> Result<()> {
+        let target = self.target(workspace, event_id)?;
+        let _lock = self.lock_target(workspace, target)?;
         let git = self.client(workspace)?;
-        self.accept_with(workspace, iid, draft, &git)
+        self.accept_with(workspace, target, draft, &git)
     }
 
     fn accept_with(
         &self,
         workspace: &Workspace,
-        iid: u64,
+        target: Target,
         draft: Draft,
         git: &GitLab,
     ) -> Result<()> {
         let mut detail = self
-            .details(workspace, iid)?
-            .context("Read the issue first")?;
+            .target_detail(workspace, target)?
+            .context("Read the item first")?;
         ensure!(
             detail.delivery == Delivery::Ready,
             "This draft is not ready to send; check delivery status"
@@ -333,8 +410,8 @@ impl App {
             "The preview changed. Reload and review before accepting"
         );
         validate_comment(&draft.comment)?;
-        let fresh = git.issue(workspace.project, iid)?;
-        verify_issue(&fresh, workspace.project, iid)?;
+        let fresh = git.target(target.kind, target.project, target.iid)?;
+        verify_target(&fresh, target)?;
         if labels(&fresh.labels) != labels(&draft.expected_labels) {
             detail.draft = Some(Draft {
                 expected_labels: fresh.labels.clone(),
@@ -343,13 +420,13 @@ impl App {
             detail.issue = fresh;
             detail.status =
                 "GitLab labels changed. Review the new baseline and accept again.".into();
-            self.finish(workspace, iid, &mut detail)?;
+            self.finish(workspace, target, &mut detail)?;
             bail!("GitLab labels changed. Review the updated draft before accepting");
         }
         let project_labels = if draft.add.is_empty() && draft.remove.is_empty() {
             vec![]
         } else {
-            git.labels(workspace.project)?
+            git.labels(target.project)?
         };
         validate_draft(&draft, &project_labels)?;
         detail.draft = Some(draft.clone());
@@ -357,12 +434,14 @@ impl App {
             detail.delivery = Delivery::CommentUnknown;
             detail.status =
                 "Comment result unknown. Check GitLab; this app will not resend it.".into();
-            self.store.record(workspace.id, iid, &detail)?;
-            if let Err(err) = git.add_comment(workspace.project, iid, &draft.comment) {
+            self.record(workspace, target, &detail)?;
+            if let Err(err) =
+                git.add_target_comment(target.kind, target.project, target.iid, &draft.comment)
+            {
                 if err.is::<CommentRejected>() {
                     detail.delivery = Delivery::Ready;
                     detail.status = err.to_string();
-                    self.store.record(workspace.id, iid, &detail)?;
+                    self.record(workspace, target, &detail)?;
                     return Err(err);
                 }
                 return Err(err
@@ -377,23 +456,23 @@ impl App {
                 "Labels pending."
             }
             .into();
-            self.store.record(workspace.id, iid, &detail)?;
-            return self.retry_labels(workspace, iid, git);
+            self.record(workspace, target, &detail)?;
+            return self.retry_labels(workspace, target, git);
         }
         detail.delivery = Delivery::Done;
         detail.status = "Comment sent.".into();
-        self.finish(workspace, iid, &mut detail)
+        self.finish(workspace, target, &mut detail)
     }
 
-    fn retry_labels(&self, workspace: &Workspace, iid: u64, git: &GitLab) -> Result<()> {
+    fn retry_labels(&self, workspace: &Workspace, target: Target, git: &GitLab) -> Result<()> {
         let mut detail = self
-            .details(workspace, iid)?
-            .context("Read the issue first")?;
+            .target_detail(workspace, target)?
+            .context("Read the item first")?;
         let Delivery::LabelsPending(approved) = &detail.delivery else {
             bail!("No approved label update to retry")
         };
-        let mut fresh = git.issue(workspace.project, iid)?;
-        verify_issue(&fresh, workspace.project, iid)?;
+        let mut fresh = git.target(target.kind, target.project, target.iid)?;
+        verify_target(&fresh, target)?;
         let current = labels(&fresh.labels);
         let mut desired = labels(&approved.expected_labels);
         for label in &approved.remove {
@@ -406,7 +485,13 @@ impl App {
                 "Labels changed after approval; no label write was made. Check GitLab manually"
             );
             fresh.labels = git
-                .set_labels(workspace.project, iid, &approved.add, &approved.remove)
+                .set_target_labels(
+                    target.kind,
+                    target.project,
+                    target.iid,
+                    &approved.add,
+                    &approved.remove,
+                )
                 .context(
                     "Label update not confirmed. Retry labels only; no comment will be resent",
                 )?
@@ -420,30 +505,31 @@ impl App {
         }
         .into();
         detail.delivery = Delivery::Done;
-        self.finish(workspace, iid, &mut detail)
+        self.finish(workspace, target, &mut detail)
     }
 
-    fn finish(&self, workspace: &Workspace, iid: u64, detail: &mut Detail) -> Result<()> {
+    fn finish(&self, workspace: &Workspace, target: Target, detail: &mut Detail) -> Result<()> {
         detail.export_path.clear();
-        self.store.record(workspace.id, iid, detail)?;
+        self.record(workspace, target, detail)?;
         let base = if workspace.export_dir.is_empty() {
             self.root.join("exports")
         } else {
             PathBuf::from(&workspace.export_dir)
         };
-        let directory = base.join(format!("workspace-{}", workspace.id));
-        match analysis::export(
+        let directory = base.join(self.account_namespace(workspace)?);
+        match analysis::export_target(
             &directory,
-            workspace.project,
-            iid,
-            &markdown(workspace, detail),
+            target.project,
+            target.kind,
+            target.iid,
+            &markdown(workspace, target, detail),
         ) {
             Ok(path) => {
                 detail.export_path = path.display().to_string();
-                self.store.record(workspace.id, iid, detail)
+                self.record(workspace, target, detail)
             }
             Err(err) => {
-                Err(err.context("Issue details saved; Markdown export failed. Use Export to retry"))
+                Err(err.context("Details saved; Markdown export failed. Use Export to retry"))
             }
         }
     }
@@ -455,9 +541,11 @@ impl Detail {
     }
 }
 
-fn verify_issue(issue: &Issue, project: u64, iid: u64) -> Result<()> {
+fn verify_target(issue: &Issue, target: Target) -> Result<()> {
     ensure!(
-        issue.project_id == Some(project) && issue.iid == iid && issue.moved_to_id.is_none(),
+        issue.project_id == Some(target.project)
+            && issue.iid == target.iid
+            && issue.moved_to_id.is_none(),
         "GitLab returned a moved issue or an issue outside the expected project"
     );
     Ok(())
@@ -557,7 +645,7 @@ fn result_text(result: Result<String>) -> String {
     result.unwrap_or_else(|err| format!("Unavailable: {err:#}"))
 }
 
-fn markdown(workspace: &Workspace, detail: &Detail) -> String {
+fn markdown(workspace: &Workspace, target: Target, detail: &Detail) -> String {
     let issue = &detail.issue;
     let unavailable = |s: &str| {
         if s.is_empty() {
@@ -567,8 +655,14 @@ fn markdown(workspace: &Workspace, detail: &Detail) -> String {
         }
     };
     let mut md = format!(
-        "# {}\n\nWorkspace: {} · project {} · issue #{}\nURL: {}\n\n## Issue\n\n{}\n\n## Discussion\n\n",
-        issue.title, workspace.name, workspace.project, issue.iid, issue.web_url, issue.description
+        "# {}\n\nGitLab connection: {} · project {} · {} {}\nURL: {}\n\n## Description\n\n{}\n\n## Discussion\n\n",
+        issue.title,
+        workspace.name,
+        target.project,
+        target.kind.display(),
+        target.iid,
+        issue.web_url,
+        issue.description
     );
     for note in &detail.notes {
         md.push_str(&format!(
@@ -610,6 +704,24 @@ mod tests {
         thread,
     };
 
+    const ITEM: Target = Target {
+        project: 1,
+        kind: ResourceKind::Issue,
+        iid: 4,
+    };
+
+    fn todo(id: u64, target: Target, action: &str) -> Todo {
+        Todo {
+            id,
+            project_id: target.project,
+            kind: target.kind,
+            iid: target.iid,
+            title: "GitLab item".into(),
+            action: action.into(),
+            created_at: "2026-12-18".into(),
+        }
+    }
+
     fn response(iid: u64, issue_labels: &[&str]) -> serde_json::Value {
         json!({"id":iid, "iid":iid,"project_id":1,"title":"Issue","description":"Context",
             "web_url":"https://example.invalid/issue","labels":issue_labels,
@@ -639,22 +751,21 @@ mod tests {
             add: vec!["triaged".into()],
             ..Draft::default()
         };
-        app.store
-            .record(
-                w.id,
-                4,
-                &Detail {
-                    issue: serde_json::from_value(response(4, &[])).unwrap(),
-                    notes: vec![],
-                    summary: String::new(),
-                    source: String::new(),
-                    draft: Some(draft.clone()),
-                    export_path: String::new(),
-                    status: String::new(),
-                    delivery: Delivery::Ready,
-                },
-            )
-            .unwrap();
+        app.record(
+            &w,
+            ITEM,
+            &Detail {
+                issue: serde_json::from_value(response(4, &[])).unwrap(),
+                notes: vec![],
+                summary: String::new(),
+                source: String::new(),
+                draft: Some(draft.clone()),
+                export_path: String::new(),
+                status: String::new(),
+                delivery: Delivery::Ready,
+            },
+        )
+        .unwrap();
         (root, app, w, draft)
     }
 
@@ -717,7 +828,7 @@ mod tests {
         draft.comment = "Thanks!\r\n \t/close".into();
         let (git, server) = mock(vec![]);
         assert!(
-            app.accept_with(&w, 4, draft, &git)
+            app.accept_with(&w, ITEM, draft, &git)
                 .unwrap_err()
                 .to_string()
                 .contains("quick actions")
@@ -763,7 +874,7 @@ mod tests {
         moved["moved_to_id"] = json!(999);
         let (git, server) = mock(vec![("GET /api/v4/projects/1/issues/4", 200, moved)]);
         assert!(
-            app.accept_with(&w, 4, draft, &git)
+            app.accept_with(&w, ITEM, draft, &git)
                 .unwrap_err()
                 .to_string()
                 .contains("moved issue")
@@ -780,12 +891,12 @@ mod tests {
             ("POST /api/v4/projects/1/issues/4/notes", 403, json!({})),
         ]);
         assert!(
-            app.accept_with(&w, 4, draft, &git)
+            app.accept_with(&w, ITEM, draft, &git)
                 .unwrap_err()
                 .is::<CommentRejected>()
         );
         assert!(matches!(
-            app.details(&w, 4).unwrap().unwrap().delivery,
+            app.target_detail(&w, ITEM).unwrap().unwrap().delivery,
             Delivery::Ready
         ));
         server.join().unwrap();
@@ -800,13 +911,13 @@ mod tests {
             response(4, &["changed"]),
         )]);
         assert!(
-            app.accept_with(&w, 4, draft, &git)
+            app.accept_with(&w, ITEM, draft, &git)
                 .unwrap_err()
                 .to_string()
                 .contains("labels changed")
         );
         assert_eq!(
-            app.details(&w, 4)
+            app.target_detail(&w, ITEM)
                 .unwrap()
                 .unwrap()
                 .draft
@@ -842,14 +953,14 @@ mod tests {
                 response(4, &["triaged"]),
             ),
         ]);
-        assert!(app.accept_with(&w, 4, draft, &git).is_err());
+        assert!(app.accept_with(&w, ITEM, draft, &git).is_err());
         assert!(matches!(
-            app.details(&w, 4).unwrap().unwrap().delivery,
+            app.target_detail(&w, ITEM).unwrap().unwrap().delivery,
             Delivery::LabelsPending(_)
         ));
-        app.retry_labels(&w, 4, &git).unwrap();
+        app.retry_labels(&w, ITEM, &git).unwrap();
         assert!(matches!(
-            app.details(&w, 4).unwrap().unwrap().delivery,
+            app.target_detail(&w, ITEM).unwrap().unwrap().delivery,
             Delivery::Done
         ));
         server.join().unwrap();
@@ -863,23 +974,23 @@ mod tests {
             ("GET /api/v4/projects/1/issues/4", 200, response(4, &[])),
             ("POST /api/v4/projects/1/issues/4/notes", 504, json!({})),
         ]);
-        assert!(app.accept_with(&w, 4, draft.clone(), &git).is_err());
+        assert!(app.accept_with(&w, ITEM, draft.clone(), &git).is_err());
         assert!(matches!(
-            app.details(&w, 4).unwrap().unwrap().delivery,
+            app.target_detail(&w, ITEM).unwrap().unwrap().delivery,
             Delivery::CommentUnknown
         ));
         assert!(
-            app.accept_with(&w, 4, draft, &git)
+            app.accept_with(&w, ITEM, draft, &git)
                 .unwrap_err()
                 .to_string()
                 .contains("not ready")
         );
-        assert!(app.retry_labels(&w, 4, &git).is_err());
+        assert!(app.retry_labels(&w, ITEM, &git).is_err());
         server.join().unwrap();
     }
 
     #[test]
-    fn workspaces_filter_and_deduplicate_after_reopen() {
+    fn account_inbox_includes_unmapped_projects_and_deduplicates_after_reopen() {
         let (root, app, w, _) = setup();
         let w2 = app
             .store
@@ -893,35 +1004,128 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap();
-        let event = |id, project_id, action: &str| Todo {
-            id,
-            project_id,
-            iid: 4,
-            title: "Issue".into(),
-            action: action.into(),
-            created_at: "2026-12-18".into(),
+        let unmapped = Target {
+            project: 9,
+            kind: ResourceKind::MergeRequest,
+            ..ITEM
         };
-        let feed = vec![
-            event(1, 1, "assigned"),
-            event(2, 2, "mentioned"),
-            event(3, 1, "build_failed"),
-        ];
+        let feed = vec![todo(1, ITEM, "assigned"), todo(2, unmapped, "mentioned")];
         let p1 = app.ingest(&w, feed.clone()).unwrap();
         let p2 = app.ingest(&w2, feed.clone()).unwrap();
-        assert!(!p1.notify && !p2.notify);
-        assert_eq!(p1.new[0].id, 1);
-        assert_eq!(p2.new[0].id, 2);
+        assert!(!p1.notify);
+        assert_eq!(p1.new.len(), 2);
+        assert!(p2.new.is_empty());
         let reopened = App::at(root.path()).unwrap();
         assert!(reopened.ingest(&w, feed).unwrap().new.is_empty());
         assert!(
             reopened
-                .ingest(&w, vec![event(4, 1, "mentioned")])
+                .ingest(&w, vec![todo(4, unmapped, "mentioned")])
                 .unwrap()
                 .notify
         );
-        assert_eq!(reopened.inbox(&w).unwrap().len(), 2);
-        assert_eq!(reopened.inbox(&w2).unwrap().len(), 1);
+        assert_eq!(reopened.inbox(&w).unwrap().len(), 3);
+        assert_eq!(reopened.inbox(&w2).unwrap().len(), 3);
         // No keyring configured: this can succeed only if the disabled steps do not access GitLab.
         reopened.action(&w, 4, Action::Automatic).unwrap();
+        assert!(
+            reopened
+                .action(&w, 4, Action::Source)
+                .unwrap_err()
+                .to_string()
+                .contains("project 9")
+        );
+    }
+
+    #[test]
+    fn automation_uses_the_account_profile_and_requires_account_wide_ai_consent() {
+        let (_root, app, legacy, _) = setup();
+        let legacy = app
+            .store
+            .save(
+                Workspace {
+                    auto_draft: true,
+                    ..legacy
+                },
+                1,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let target = Target {
+            project: 99,
+            kind: ResourceKind::MergeRequest,
+            ..ITEM
+        };
+        app.ingest(&legacy, vec![todo(81, target, "mentioned")])
+            .unwrap();
+        // No keyring or GitLab calls are needed when v1 consent did not cover this account scope.
+        app.action(&legacy, 81, Action::Automatic).unwrap();
+        let connection = app
+            .store
+            .save(
+                Workspace {
+                    name: "Account".into(),
+                    ..Workspace::default()
+                },
+                1,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let legacy = app
+            .store
+            .save(
+                Workspace {
+                    global_ai_opt_in: true,
+                    ..legacy
+                },
+                1,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            app.store.automation_profile(legacy.id).unwrap().unwrap().id,
+            connection.id
+        );
+        app.action(&legacy, 81, Action::Automatic).unwrap();
+        assert!(app.details(&connection, 81).unwrap().is_none());
+    }
+
+    #[test]
+    fn mr_approval_routes_to_the_event_project_and_keeps_issue_draft_separate() {
+        let (_root, app, w, mut draft) = setup();
+        draft.add.clear();
+        let mr = Target {
+            project: 99,
+            kind: ResourceKind::MergeRequest,
+            ..ITEM
+        };
+        app.ingest(
+            &w,
+            vec![todo(81, mr, "mentioned"), todo(79, ITEM, "mentioned")],
+        )
+        .unwrap();
+        let mut body = response(4, &[]);
+        body["project_id"] = json!(99);
+        let mut detail = app.target_detail(&w, ITEM).unwrap().unwrap();
+        detail.issue = serde_json::from_value(body.clone()).unwrap();
+        detail.draft = Some(draft.clone());
+        app.record(&w, mr, &detail).unwrap();
+        let (git, server) = mock(vec![
+            ("GET /api/v4/projects/99/merge_requests/4", 200, body),
+            (
+                "POST /api/v4/projects/99/merge_requests/4/notes",
+                201,
+                json!({"id": 1}),
+            ),
+        ]);
+        app.accept_with(&w, app.target(&w, 81).unwrap(), draft, &git)
+            .unwrap();
+        assert!(matches!(
+            app.details(&w, 79).unwrap().unwrap().delivery,
+            Delivery::Ready
+        ));
+        let completed = app.details(&w, 81).unwrap().unwrap();
+        assert!(matches!(completed.delivery, Delivery::Done));
+        assert!(completed.export_path.ends_with("project-99-mr-4.md"));
+        server.join().unwrap();
     }
 }

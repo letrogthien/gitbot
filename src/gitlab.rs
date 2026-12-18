@@ -28,18 +28,53 @@ pub struct User {
     pub username: String,
 }
 
-/// Normalized GitLab issue To-Do event (`assigned`, `mentioned`, or `directly_addressed`).
+/// GitLab resource kind tracked in the inbox.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub enum ResourceKind {
+    #[default]
+    Issue,
+    MergeRequest,
+}
+
+impl ResourceKind {
+    /// Returns the GitLab REST API v4 path segment for this resource kind.
+    pub const fn api_segment(self) -> &'static str {
+        match self {
+            Self::Issue => "issues",
+            Self::MergeRequest => "merge_requests",
+        }
+    }
+
+    /// Returns a human-readable label for this resource kind.
+    pub const fn display(self) -> &'static str {
+        match self {
+            Self::Issue => "Issue",
+            Self::MergeRequest => "Merge request",
+        }
+    }
+}
+
+impl fmt::Display for ResourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display())
+    }
+}
+
+/// Normalized GitLab To-Do event (issue `assigned`/`mentioned`/`directly_addressed`
+/// or merge request `mentioned`/`directly_addressed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Todo {
     pub id: u64,
     pub project_id: u64,
+    #[serde(default)]
+    pub kind: ResourceKind,
     pub iid: u64,
     pub title: String,
     pub action: String,
     pub created_at: String,
 }
 
-/// GitLab issue details.
+/// GitLab issue or merge request details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
     pub iid: u64,
@@ -58,7 +93,7 @@ pub struct Issue {
     pub assignees: Vec<User>,
 }
 
-/// Non-system discussion note on a GitLab issue.
+/// Non-system discussion note on a GitLab issue or merge request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -194,7 +229,8 @@ impl GitLab {
         decode_json(response, &url)
     }
 
-    /// Returns pending issue To-Dos filtered to `assigned`, `mentioned`, and `directly_addressed`.
+    /// Returns pending To-Dos filtered to issue `assigned`/`mentioned`/`directly_addressed`
+    /// and merge request `mentioned`/`directly_addressed`.
     pub fn todos(&self) -> Result<Vec<Todo>> {
         let mut url = self.endpoint("todos")?;
         url.query_pairs_mut()
@@ -204,15 +240,11 @@ impl GitLab {
         let raw_items: Vec<RawTodo> = self.get_paginated(url)?;
         let mut todos = Vec::with_capacity(raw_items.len());
         for raw in raw_items {
-            if raw.target_type != "Issue" {
-                continue;
-            }
-            if !matches!(
-                raw.action_name.as_str(),
-                "assigned" | "mentioned" | "directly_addressed"
-            ) {
-                continue;
-            }
+            let kind = match (raw.target_type.as_str(), raw.action_name.as_str()) {
+                ("Issue", "assigned" | "mentioned" | "directly_addressed") => ResourceKind::Issue,
+                ("MergeRequest", "mentioned" | "directly_addressed") => ResourceKind::MergeRequest,
+                _ => continue,
+            };
             if let Some(state) = raw.state.as_deref()
                 && state != "pending"
             {
@@ -224,11 +256,13 @@ impl GitLab {
                 .map(|p| p.id)
                 .or_else(|| raw.target.as_ref().and_then(|t| t.project_id))
                 .ok_or_else(|| anyhow!("GitLab todo {} is missing project id", raw.id))?;
-            let iid = raw
-                .target
-                .as_ref()
-                .and_then(|t| t.iid)
-                .ok_or_else(|| anyhow!("GitLab todo {} is missing target issue iid", raw.id))?;
+            let iid = raw.target.as_ref().and_then(|t| t.iid).ok_or_else(|| {
+                anyhow!(
+                    "GitLab todo {} is missing target {} iid",
+                    raw.id,
+                    kind.display().to_ascii_lowercase()
+                )
+            })?;
             let title = raw
                 .target
                 .and_then(|t| t.title)
@@ -238,6 +272,7 @@ impl GitLab {
             todos.push(Todo {
                 id: raw.id,
                 project_id,
+                kind,
                 iid,
                 title,
                 action: raw.action_name,
@@ -247,17 +282,24 @@ impl GitLab {
         Ok(todos)
     }
 
-    /// Fetches a single issue (`GET /api/v4/projects/:project/issues/:iid`).
-    pub fn issue(&self, project: u64, iid: u64) -> Result<Issue> {
-        let url = self.endpoint(&format!("projects/{project}/issues/{iid}"))?;
+    /// Fetches a single issue or merge request (`GET /api/v4/projects/:project/{issues|merge_requests}/:iid`).
+    pub fn target(&self, kind: ResourceKind, project: u64, iid: u64) -> Result<Issue> {
+        let segment = kind.api_segment();
+        let url = self.endpoint(&format!("projects/{project}/{segment}/{iid}"))?;
         let deadline = Instant::now() + self.total_timeout;
         let response = self.get_with_retry(&url, deadline)?;
         decode_json(response, &url)
     }
 
-    /// Fetches chronological non-system notes on an issue across all pages.
-    pub fn notes(&self, project: u64, iid: u64) -> Result<Vec<Note>> {
-        let mut url = self.endpoint(&format!("projects/{project}/issues/{iid}/notes"))?;
+    /// Fetches a single issue (`GET /api/v4/projects/:project/issues/:iid`).
+    pub fn issue(&self, project: u64, iid: u64) -> Result<Issue> {
+        self.target(ResourceKind::Issue, project, iid)
+    }
+
+    /// Fetches chronological non-system notes on an issue or merge request across all pages.
+    pub fn target_notes(&self, kind: ResourceKind, project: u64, iid: u64) -> Result<Vec<Note>> {
+        let segment = kind.api_segment();
+        let mut url = self.endpoint(&format!("projects/{project}/{segment}/{iid}/notes"))?;
         url.query_pairs_mut()
             .append_pair("sort", "asc")
             .append_pair("order_by", "created_at")
@@ -274,6 +316,11 @@ impl GitLab {
             .collect())
     }
 
+    /// Fetches chronological non-system notes on an issue across all pages.
+    pub fn notes(&self, project: u64, iid: u64) -> Result<Vec<Note>> {
+        self.target_notes(ResourceKind::Issue, project, iid)
+    }
+
     /// Fetches all label names defined on a project across all pages.
     pub fn labels(&self, project: u64) -> Result<Vec<String>> {
         let mut url = self.endpoint(&format!("projects/{project}/labels"))?;
@@ -284,12 +331,20 @@ impl GitLab {
         Ok(raw_labels.into_iter().map(|label| label.name).collect())
     }
 
-    /// Posts a comment to an issue (`POST /api/v4/projects/:project/issues/:iid/notes`).
+    /// Posts a comment to an issue or merge request
+    /// (`POST /api/v4/projects/:project/{issues|merge_requests}/:iid/notes`).
     ///
     /// Never retries automatically so an ambiguous timeout cannot duplicate a comment.
-    pub fn add_comment(&self, project: u64, iid: u64, body: &str) -> Result<()> {
+    pub fn add_target_comment(
+        &self,
+        kind: ResourceKind,
+        project: u64,
+        iid: u64,
+        body: &str,
+    ) -> Result<()> {
         ensure!(!body.trim().is_empty(), "comment body must not be empty");
-        let url = self.endpoint(&format!("projects/{project}/issues/{iid}/notes"))?;
+        let segment = kind.api_segment();
+        let url = self.endpoint(&format!("projects/{project}/{segment}/{iid}/notes"))?;
         let payload = CreateNotePayload { body };
         let response = self.send_mutation(Method::POST, &url, &payload)?;
         if matches!(
@@ -312,9 +367,18 @@ impl GitLab {
         Ok(())
     }
 
-    /// Applies incremental label additions/removals on an issue (`PUT /api/v4/projects/:project/issues/:iid`).
-    pub fn set_labels(
+    /// Posts a comment to an issue (`POST /api/v4/projects/:project/issues/:iid/notes`).
+    ///
+    /// Never retries automatically so an ambiguous timeout cannot duplicate a comment.
+    pub fn add_comment(&self, project: u64, iid: u64, body: &str) -> Result<()> {
+        self.add_target_comment(ResourceKind::Issue, project, iid, body)
+    }
+
+    /// Applies incremental label additions/removals on an issue or merge request
+    /// (`PUT /api/v4/projects/:project/{issues|merge_requests}/:iid`).
+    pub fn set_target_labels(
         &self,
+        kind: ResourceKind,
         project: u64,
         iid: u64,
         add: &[String],
@@ -326,7 +390,8 @@ impl GitLab {
         validate_label_list(add)?;
         validate_label_list(remove)?;
 
-        let url = self.endpoint(&format!("projects/{project}/issues/{iid}"))?;
+        let segment = kind.api_segment();
+        let url = self.endpoint(&format!("projects/{project}/{segment}/{iid}"))?;
         let payload = UpdateLabelsPayload {
             add_labels: (!add.is_empty()).then(|| add.join(",")),
             remove_labels: (!remove.is_empty()).then(|| remove.join(",")),
@@ -342,7 +407,8 @@ impl GitLab {
         let updated: Updated = decode_json(response, &url)?;
         ensure!(
             updated.project_id == project && updated.iid == iid,
-            "GitLab returned an unexpected issue after updating labels"
+            "GitLab returned an unexpected {} after updating labels",
+            kind.display().to_ascii_lowercase()
         );
         ensure!(
             add.iter().all(|label| updated.labels.contains(label))
@@ -350,6 +416,17 @@ impl GitLab {
             "GitLab did not confirm the approved label changes"
         );
         Ok(Some(updated.labels))
+    }
+
+    /// Applies incremental label additions/removals on an issue (`PUT /api/v4/projects/:project/issues/:iid`).
+    pub fn set_labels(
+        &self,
+        project: u64,
+        iid: u64,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        self.set_target_labels(ResourceKind::Issue, project, iid, add, remove)
     }
 
     fn endpoint(&self, relative: &str) -> Result<Url> {
@@ -1195,6 +1272,7 @@ mod tests {
                 Todo {
                     id: 101,
                     project_id: 42,
+                    kind: ResourceKind::Issue,
                     iid: 9,
                     title: "Crash on startup".into(),
                     action: "assigned".into(),
@@ -1203,6 +1281,7 @@ mod tests {
                 Todo {
                     id: 104,
                     project_id: 55,
+                    kind: ResourceKind::Issue,
                     iid: 12,
                     title: "Fallback body title".into(),
                     action: "mentioned".into(),
@@ -1211,6 +1290,7 @@ mod tests {
                 Todo {
                     id: 105,
                     project_id: 55,
+                    kind: ResourceKind::Issue,
                     iid: 14,
                     title: "Direct ping".into(),
                     action: "directly_addressed".into(),
@@ -1589,6 +1669,7 @@ mod tests {
         let todo = Todo {
             id: 10,
             project_id: 42,
+            kind: ResourceKind::Issue,
             iid: 7,
             title: "Fix bug".into(),
             action: "assigned".into(),
@@ -1626,5 +1707,354 @@ mod tests {
             serde_json::from_str::<Note>(&serde_json::to_string(&note).unwrap()).unwrap(),
             note
         );
+    }
+
+    #[test]
+    fn resource_kind_helpers_traits_and_legacy_todo_deserialization() {
+        fn assert_kind_traits<
+            T: Clone
+                + Copy
+                + fmt::Debug
+                + fmt::Display
+                + Default
+                + PartialEq
+                + Eq
+                + std::hash::Hash
+                + Serialize
+                + for<'de> Deserialize<'de>,
+        >() {
+        }
+        assert_kind_traits::<ResourceKind>();
+
+        assert_eq!(ResourceKind::default(), ResourceKind::Issue);
+        assert_eq!(ResourceKind::Issue.api_segment(), "issues");
+        assert_eq!(ResourceKind::MergeRequest.api_segment(), "merge_requests");
+        assert_eq!(ResourceKind::Issue.display(), "Issue");
+        assert_eq!(ResourceKind::MergeRequest.display(), "Merge request");
+        assert_eq!(format!("{}", ResourceKind::Issue), "Issue");
+        assert_eq!(format!("{}", ResourceKind::MergeRequest), "Merge request");
+
+        let mut kinds = HashSet::new();
+        kinds.insert(ResourceKind::Issue);
+        kinds.insert(ResourceKind::MergeRequest);
+        assert_eq!(kinds.len(), 2);
+
+        // Old persisted Todo JSON without `kind` must deserialize as `ResourceKind::Issue`.
+        let legacy_json = r#"{
+            "id": 10,
+            "project_id": 42,
+            "iid": 7,
+            "title": "Legacy issue event",
+            "action": "assigned",
+            "created_at": "2026-12-18T10:00:00Z"
+        }"#;
+        let legacy_todo: Todo = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_todo.kind, ResourceKind::Issue);
+        assert_eq!(legacy_todo.id, 10);
+        assert_eq!(legacy_todo.project_id, 42);
+        assert_eq!(legacy_todo.iid, 7);
+
+        let mr_todo = Todo {
+            id: 11,
+            project_id: 99,
+            kind: ResourceKind::MergeRequest,
+            iid: 19,
+            title: "Refactor auth".into(),
+            action: "mentioned".into(),
+            created_at: "2026-12-18T11:00:00Z".into(),
+        };
+        let encoded = serde_json::to_string(&mr_todo).unwrap();
+        assert_eq!(serde_json::from_str::<Todo>(&encoded).unwrap(), mr_todo);
+    }
+
+    #[test]
+    fn todos_includes_mr_mentions_and_filters_non_mention_mr_actions() {
+        let payload = r#"[
+            {
+                "id": 201,
+                "project": {"id": 42},
+                "action_name": "assigned",
+                "target_type": "Issue",
+                "target": {"iid": 9, "title": "Issue assigned"},
+                "state": "pending",
+                "created_at": "2026-12-18T10:00:00Z"
+            },
+            {
+                "id": 202,
+                "project": {"id": 77},
+                "action_name": "mentioned",
+                "target_type": "MergeRequest",
+                "target": {"iid": 19, "title": "MR mentioned"},
+                "state": "pending",
+                "created_at": "2026-12-18T10:01:00Z"
+            },
+            {
+                "id": 203,
+                "action_name": "directly_addressed",
+                "target_type": "MergeRequest",
+                "target": {"iid": 20, "project_id": 88, "title": ""},
+                "body": "Direct MR ping",
+                "created_at": "2026-12-18T10:02:00Z"
+            },
+            {
+                "id": 204,
+                "project": {"id": 77},
+                "action_name": "assigned",
+                "target_type": "MergeRequest",
+                "target": {"iid": 21, "title": "MR assigned ignored"},
+                "created_at": "2026-12-18T10:03:00Z"
+            },
+            {
+                "id": 205,
+                "project": {"id": 77},
+                "action_name": "review_requested",
+                "target_type": "MergeRequest",
+                "target": {"iid": 22, "title": "MR review ignored"},
+                "created_at": "2026-12-18T10:04:00Z"
+            },
+            {
+                "id": 206,
+                "project": {"id": 77},
+                "action_name": "approval_required",
+                "target_type": "MergeRequest",
+                "target": {"iid": 23, "title": "MR approval ignored"},
+                "created_at": "2026-12-18T10:05:00Z"
+            },
+            {
+                "id": 207,
+                "project": {"id": 77},
+                "action_name": "mentioned",
+                "target_type": "MergeRequest",
+                "target": {"iid": 24, "title": "Done MR mention"},
+                "state": "done",
+                "created_at": "2026-12-18T10:06:00Z"
+            },
+            {
+                "id": 208,
+                "project": {"id": 77},
+                "action_name": "mentioned",
+                "target_type": "Commit",
+                "target": {"iid": 25, "title": "Commit mention ignored"},
+                "created_at": "2026-12-18T10:07:00Z"
+            }
+        ]"#;
+
+        let server = MockServer::start(vec![MockResponse::json(200, payload)]);
+        let gl = GitLab::new(&server.base_url(), "tok-mr-todos").unwrap();
+        let todos = gl.todos().unwrap();
+        assert_eq!(
+            todos,
+            vec![
+                Todo {
+                    id: 201,
+                    project_id: 42,
+                    kind: ResourceKind::Issue,
+                    iid: 9,
+                    title: "Issue assigned".into(),
+                    action: "assigned".into(),
+                    created_at: "2026-12-18T10:00:00Z".into(),
+                },
+                Todo {
+                    id: 202,
+                    project_id: 77,
+                    kind: ResourceKind::MergeRequest,
+                    iid: 19,
+                    title: "MR mentioned".into(),
+                    action: "mentioned".into(),
+                    created_at: "2026-12-18T10:01:00Z".into(),
+                },
+                Todo {
+                    id: 203,
+                    project_id: 88,
+                    kind: ResourceKind::MergeRequest,
+                    iid: 20,
+                    title: "Direct MR ping".into(),
+                    action: "directly_addressed".into(),
+                    created_at: "2026-12-18T10:02:00Z".into(),
+                },
+            ]
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn target_and_target_notes_support_merge_requests() {
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                r#"{
+                    "iid": 19,
+                    "project_id": 77,
+                    "title": "Improve MR handling",
+                    "description": null,
+                    "web_url": "https://gitlab.example/group/repo/-/merge_requests/19",
+                    "labels": ["backend", "review"],
+                    "author": {"id": 1, "username": "alice"},
+                    "assignees": [{"id": 2, "username": "bob"}],
+                    "source_branch": "feat/mr",
+                    "target_branch": "main"
+                }"#,
+            ),
+            MockResponse::json(
+                200,
+                r#"[
+                    {"body": "Please check edge case", "author": {"id": 1, "username": "alice"}, "system": false},
+                    {"body": "marked as ready", "author": {"id": 1, "username": "alice"}, "system": true}
+                ]"#,
+            )
+            .with_header("x-next-page", "2"),
+            MockResponse::json(
+                200,
+                r#"[
+                    {"body": "Fixed in latest commit", "author": {"id": 2, "username": "bob"}}
+                ]"#,
+            ),
+        ]);
+
+        let gl = GitLab::new(&server.base_url(), "tok-mr-read").unwrap();
+        let mr = gl.target(ResourceKind::MergeRequest, 77, 19).unwrap();
+        assert_eq!(mr.iid, 19);
+        assert_eq!(mr.project_id, Some(77));
+        assert_eq!(mr.moved_to_id, None);
+        assert_eq!(mr.title, "Improve MR handling");
+        assert_eq!(mr.description, "");
+        assert_eq!(
+            mr.web_url,
+            "https://gitlab.example/group/repo/-/merge_requests/19"
+        );
+        assert_eq!(mr.labels, vec!["backend", "review"]);
+        assert_eq!(mr.author.username, "alice");
+        assert_eq!(mr.assignees.len(), 1);
+
+        let notes = gl.target_notes(ResourceKind::MergeRequest, 77, 19).unwrap();
+        assert_eq!(
+            notes,
+            vec![
+                Note {
+                    body: "Please check edge case".into(),
+                    author: User {
+                        id: 1,
+                        username: "alice".into(),
+                    },
+                },
+                Note {
+                    body: "Fixed in latest commit".into(),
+                    author: User {
+                        id: 2,
+                        username: "bob".into(),
+                    },
+                },
+            ]
+        );
+
+        let reqs = server.finish();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].target, "/api/v4/projects/77/merge_requests/19");
+        assert!(
+            reqs[1]
+                .target
+                .starts_with("/api/v4/projects/77/merge_requests/19/notes?")
+        );
+        assert!(reqs[2].target.contains("page=2"));
+    }
+
+    #[test]
+    fn target_mutations_support_merge_requests_and_preserve_write_safety() {
+        let server = MockServer::start(vec![
+            // 0: valid MR comment
+            MockResponse::json(201, r#"{"id": 901}"#),
+            // 1: valid MR label update
+            MockResponse::json(200, r#"{"iid": 19, "project_id": 77, "labels": ["ready"]}"#),
+            // 2: MR comment redirect must not be followed
+            MockResponse::json(302, "{}").with_header("Location", "/login"),
+            // 3: MR label redirect must not be followed
+            MockResponse::json(307, "{}").with_header("Location", "/other-mr"),
+            // 4: MR comment 429 must never auto-retry and returns CommentRejected
+            MockResponse::json(429, "").with_header("Retry-After", "0"),
+            // 5: MR label 429 must never auto-retry
+            MockResponse::json(429, "").with_header("Retry-After", "0"),
+            // 6: MR label identity mismatch (wrong iid)
+            MockResponse::json(
+                200,
+                r#"{"iid": 999, "project_id": 77, "labels": ["ready"]}"#,
+            ),
+            // 7: MR label confirmation failure (missing added label)
+            MockResponse::json(200, r#"{"iid": 19, "project_id": 77, "labels": []}"#),
+        ]);
+
+        let gl = GitLab::new(&server.base_url(), "tok-mr-write").unwrap();
+        gl.add_target_comment(ResourceKind::MergeRequest, 77, 19, "Looks good!")
+            .unwrap();
+        let updated = gl
+            .set_target_labels(
+                ResourceKind::MergeRequest,
+                77,
+                19,
+                &["ready".into()],
+                &["wip".into()],
+            )
+            .unwrap();
+        assert_eq!(updated, Some(vec!["ready".into()]));
+
+        // Empty add + remove is a no-op (no HTTP request).
+        assert_eq!(
+            gl.set_target_labels(ResourceKind::MergeRequest, 77, 19, &[], &[])
+                .unwrap(),
+            None
+        );
+
+        // Redirects blocked on MR mutations.
+        assert!(
+            gl.add_target_comment(ResourceKind::MergeRequest, 77, 19, "no redirect")
+                .is_err()
+        );
+        assert!(
+            gl.set_target_labels(ResourceKind::MergeRequest, 77, 19, &["ready".into()], &[])
+                .is_err()
+        );
+
+        // 429 never retried; comment rejection preserves CommentRejected.
+        let rejected = gl
+            .add_target_comment(ResourceKind::MergeRequest, 77, 19, "once only")
+            .expect_err("429 must fail without retry");
+        assert!(rejected.downcast_ref::<CommentRejected>().is_some());
+        assert!(
+            gl.set_target_labels(ResourceKind::MergeRequest, 77, 19, &["ready".into()], &[])
+                .is_err()
+        );
+
+        // Response identity check and label confirmation check on MR.
+        let mismatch = gl
+            .set_target_labels(ResourceKind::MergeRequest, 77, 19, &["ready".into()], &[])
+            .expect_err("wrong iid must fail");
+        assert!(format!("{mismatch:#}").contains("merge request"));
+
+        let unconfirmed = gl
+            .set_target_labels(ResourceKind::MergeRequest, 77, 19, &["ready".into()], &[])
+            .expect_err("missing added label must fail");
+        assert!(format!("{unconfirmed:#}").contains("approved label changes"));
+
+        let reqs = server.finish();
+        assert_eq!(reqs.len(), 8);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(
+            reqs[0].target,
+            "/api/v4/projects/77/merge_requests/19/notes"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+            serde_json::json!({"body": "Looks good!"})
+        );
+        assert_eq!(reqs[1].method, "PUT");
+        assert_eq!(reqs[1].target, "/api/v4/projects/77/merge_requests/19");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({"add_labels": "ready", "remove_labels": "wip"})
+        );
+        assert!(reqs.iter().all(|req| {
+            req.target
+                .starts_with("/api/v4/projects/77/merge_requests/19")
+        }));
     }
 }
